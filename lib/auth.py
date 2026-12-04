@@ -14,10 +14,18 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import re
-import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from lib.command_security import (
+    check_dangerous_patterns,
+    segment_command,
+    split_command_segments,
+    strip_redirects,
+    tokenize_command,
+)
 from lib.constants import PROTECTED_REDIRECT_TARGET_RE, SUDO_ALLOWED_WILDCARD
 from lib.crypto import hash_api_key, verify_api_key
 from lib.redos_protection import compile_safe_pattern, safe_regex_search
@@ -55,8 +63,9 @@ class AuthResult:
 class RulesSnapshot:
     """Immutable snapshot of all authorization rules.
 
-    All regex compilation happens once at construction; readers only ever
-    observe a fully-built, atomically-swapped snapshot.
+    All regex compilation and allow-entry tokenization happens once at
+    construction; readers only ever observe a fully-built,
+    atomically-swapped snapshot.
     """
 
     block_patterns: tuple[tuple[str, re.Pattern[str]], ...]
@@ -77,23 +86,7 @@ def _extract_base_command(command: str) -> str:
     :func:`shlex.split` for POSIX shell tokenization, strips leading path
     components, and validates the command name against a safe character set.
     """
-    from lib.command_security import segment_command
-
     return segment_command(command)
-
-
-def _tokenize_command(command: str) -> list[str]:
-    """Tokenize a command string for prefix matching of allowed commands.
-
-    Multi-part allowed commands (e.g. ``"btrfs filesystem show"``) are
-    matched as a token prefix of the actual command, so ``shlex`` tokenization
-    is used for both sides.  Falls back to whitespace splitting on a lexer
-    error so a malformed command still degrades gracefully.
-    """
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return command.split()
 
 
 def _split_command_segments(command: str) -> list[str]:
@@ -101,8 +94,6 @@ def _split_command_segments(command: str) -> list[str]:
 
     Delegates to :func:`lib.command_security.split_command_segments`.
     """
-    from lib.command_security import split_command_segments
-
     return split_command_segments(command)
 
 
@@ -113,9 +104,173 @@ def _strip_redirects(command: str) -> str:
     ``>file``, etc. are removed before :func:`_split_command_segments` runs,
     preventing phantom segments (e.g. the ``"1"`` in ``2>&1``).
     """
-    from lib.command_security import strip_redirects
-
     return strip_redirects(command)
+
+
+# ---------------------------------------------------------------------------
+# Rule matching (module level: one matcher for the engine, tests and tools)
+# ---------------------------------------------------------------------------
+
+#: Key under which a rule's pre-tokenized ``commands`` entries live on a
+#: :class:`RulesSnapshot` rule.  Internal to this module — config validation
+#: rebuilds rules from only ``targets``/``commands``/``sudo_allowed``, so the
+#: key can never appear in the config file itself.
+_RULE_COMMAND_TOKENS = "_cmd_tokens"
+
+
+def tokenize_rule_entries(commands: object) -> list[tuple[str, list[str]]]:
+    """Tokenize a rule's ``commands`` list for token-prefix matching.
+
+    Args:
+        commands: The configured ``commands`` value of a rule.
+
+    Returns:
+        ``(entry, tokens)`` pairs in configuration order.  Non-string
+        entries are dropped; entries that cannot be shlex-tokenized
+        (e.g. unbalanced quotes) carry an empty token list and therefore
+        never match — fail closed.
+    """
+    if not isinstance(commands, (list, tuple)):
+        return []
+    entries: list[tuple[str, list[str]]] = []
+    for entry in commands:
+        if isinstance(entry, str):
+            entries.append((entry, tokenize_command(entry)))
+    return entries
+
+
+def normalize_rules(rules: object) -> tuple[dict[str, object], ...]:
+    """Copy each rule and cache its tokenized commands on the copy.
+
+    Runs once per config load inside
+    :meth:`AuthorizationManager._build_snapshot`.  :func:`match_rule_tokens`
+    then reads the cache instead of re-running ``shlex`` for every allow
+    entry of every rule on every request.
+
+    Args:
+        rules: A rule list from the config.
+
+    Returns:
+        Shallow copies of the dict rules (with
+        :data:`_RULE_COMMAND_TOKENS` attached) as a tuple.  Non-dict
+        entries are dropped: validation rejects them, and the sudoers
+        collector ignores malformed rules the same way.
+    """
+    if not isinstance(rules, (list, tuple)):
+        return ()
+    normalized: list[dict[str, object]] = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        copy = dict(rule)
+        copy[_RULE_COMMAND_TOKENS] = tokenize_rule_entries(rule.get("commands"))
+        normalized.append(copy)
+    return tuple(normalized)
+
+
+def normalize_rule_layers(entries: object) -> tuple[dict[str, object], ...]:
+    """Pre-tokenize the ``rules`` of an ``api_keys`` or ``networks`` list.
+
+    Shallow-copies each entry and replaces its ``rules`` with
+    :func:`normalize_rules` output so every layer of the authorization
+    chain hits the token cache, not only the default layer.
+
+    Args:
+        entries: The configured ``api_keys`` or ``networks`` list.
+
+    Returns:
+        Copies of the dict entries with normalized rules; malformed
+        entries are dropped as in :func:`normalize_rules`.
+    """
+    if not isinstance(entries, (list, tuple)):
+        return ()
+    normalized: list[dict[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        copy = dict(entry)
+        if isinstance(entry.get("rules"), (list, tuple)):
+            copy["rules"] = normalize_rules(entry["rules"])
+        normalized.append(copy)
+    return tuple(normalized)
+
+
+def match_rule_tokens(
+    command: str, rules: Sequence[dict], target: str
+) -> tuple[frozenset[str], str] | None:
+    """Return ``(sudo_set, matched_command)`` when a rule allows *command*.
+
+    Allowed commands are matched as a **token prefix** of the actual
+    command: an entry of ``"btrfs filesystem show"`` allows
+    ``btrfs filesystem show /mnt/sdc1`` but not ``btrfs filesystem usage``.
+    The command's first token is reduced to its base name so
+    ``/usr/bin/ls -la`` matches an allowed ``"ls"``.  Both sides are
+    compared as shlex token lists, so quoting is respected consistently.
+
+    Args:
+        command: The raw command string.
+        rules: Rule dicts — normally a :class:`RulesSnapshot` layer, whose
+            entries carry the pre-tokenized cache from
+            :func:`normalize_rules`.  Raw config rules are tokenized on
+            the fly: correct, but slower — build rules with
+            ``normalize_rules`` on hot paths.
+        target: The SSH target identifier the command runs against.
+
+    Returns:
+        ``(sudo_set, matched_command)`` where ``sudo_set`` is the matched
+        rule's resolved ``sudo_allowed`` (``{"*"}`` for the wildcard) and
+        ``matched_command`` is the configured entry that matched — or
+        ``None`` when no applicable rule allows the command.  Callers must
+        treat ``None`` as "no match — fall through to the next layer" and
+        any frozenset, including an empty one, as "rule matched".
+    """
+    actual_tokens = tokenize_command(command)
+    if not actual_tokens:
+        return None
+    # Strip leading path components from the first token so that
+    # "/usr/bin/ls -la" matches an allowed command of "ls".
+    actual_tokens = [os.path.basename(actual_tokens[0])] + actual_tokens[1:]
+
+    base_cmd = _extract_base_command(command)
+    if not base_cmd:
+        return None
+
+    for rule in rules:
+        targets = rule.get("targets", [])
+
+        # Rule must apply to the requested target
+        if "*" not in targets and target not in targets:
+            continue
+
+        # Pre-tokenized at snapshot build; raw rules tokenize here instead.
+        entries = rule.get(_RULE_COMMAND_TOKENS)
+        if entries is None:
+            entries = tokenize_rule_entries(rule.get("commands", []))
+
+        # Find a configured command that matches as a token prefix.
+        matched = None
+        for allowed, allowed_tokens in entries:
+            if allowed == SUDO_ALLOWED_WILDCARD:
+                matched = SUDO_ALLOWED_WILDCARD
+                break
+            if (
+                allowed_tokens
+                and actual_tokens[: len(allowed_tokens)] == allowed_tokens
+            ):
+                matched = allowed
+                break
+
+        if matched is None:
+            continue
+
+        sudo_allowed = rule.get("sudo_allowed", [])
+        if SUDO_ALLOWED_WILDCARD in sudo_allowed:
+            sudo_set = frozenset({SUDO_ALLOWED_WILDCARD})
+        else:
+            sudo_set = frozenset(sudo_allowed)
+        return sudo_set, matched
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +577,7 @@ class AuthorizationManager:
         source_ip: str | None = None,
         api_key: str | None = None,
     ) -> list[str]:
-        """Collect all command base names allowed for this client context and target.
+        """Collect all command entries allowed for this client context and target.
 
         Args:
             target: SSH target ID (mandatory).
@@ -430,9 +585,9 @@ class AuthorizationManager:
             api_key: Raw API key.  ``None`` means not provided.
 
         Returns:
-            Deduplicated, sorted list of command names (or ``["*"]`` if full
-            access).  Returns ``[]`` if the target does not exist or nothing
-            is allowed.
+            Deduplicated, sorted list of configured command entries (single
+            or multi-token strings; or ``["*"]`` if full access).  Returns
+            ``[]`` if the target does not exist or nothing is allowed.
 
         Note:
             Block patterns are **not** considered — the caller is responsible
@@ -505,8 +660,6 @@ class AuthorizationManager:
 
         Returns ``None`` if the command is clean.
         """
-        from lib.command_security import check_dangerous_patterns
-
         found = check_dangerous_patterns(command)
         if found:
             reason = f"blocked: dangerous shell pattern(s) — {', '.join(found)}"
@@ -544,9 +697,9 @@ class AuthorizationManager:
                 (p, compile_safe_pattern(p, re.IGNORECASE))
                 for p in data.get("block_patterns", [])
             ),
-            default_rules=tuple(allowed_commands.get("default", [])),
-            api_keys=tuple(allowed_commands.get("api_keys", [])),
-            networks=tuple(allowed_commands.get("networks", [])),
+            default_rules=normalize_rules(allowed_commands.get("default", [])),
+            api_keys=normalize_rule_layers(allowed_commands.get("api_keys", [])),
+            networks=normalize_rule_layers(allowed_commands.get("networks", [])),
         )
         _check_network_host_bits(snapshot.networks)
         return snapshot
@@ -613,67 +766,22 @@ class AuthorizationManager:
         return None
 
     def _match_rule(
-        self, command: str, rules: list[dict], target: str
+        self, command: str, rules: Sequence[dict], target: str
     ) -> tuple[frozenset[str], str] | None:
         """Return ``(sudo_set, matched_command)`` when a rule allows *command*.
 
-        Allowed commands may be multi-part (e.g. ``"btrfs filesystem show"``);
-        such a command matches when its tokens form a prefix of the actual
-        command's tokens.  Returns ``None`` when no rule matches.
+        Thin delegation to :func:`match_rule_tokens`; kept as a method so
+        existing callers and tests stay unchanged.
         """
-
-        actual_tokens = _tokenize_command(command)
-        if not actual_tokens:
-            return None
-        # Strip leading path components from the first token so that
-        # "/usr/bin/ls -la" matches an allowed command of "ls".
-        import os as _os
-
-        actual_tokens = [_os.path.basename(actual_tokens[0])] + actual_tokens[1:]
-
-        base_cmd = _extract_base_command(command)
-        if not base_cmd:
-            return None
-
-        for rule in rules:
-            targets = rule.get("targets", [])
-            commands = rule.get("commands", [])
-
-            # Rule must apply to the requested target
-            if "*" not in targets and target not in targets:
-                continue
-
-            # Find a configured command that matches as a token prefix.
-            matched = None
-            for allowed in commands:
-                if not isinstance(allowed, str):
-                    continue
-                if allowed == SUDO_ALLOWED_WILDCARD:
-                    matched = SUDO_ALLOWED_WILDCARD
-                    break
-                allowed_tokens = _tokenize_command(allowed)
-                if allowed_tokens and actual_tokens[: len(allowed_tokens)] == allowed_tokens:
-                    matched = allowed
-                    break
-
-            if matched is None:
-                continue
-
-            sudo_allowed = rule.get("sudo_allowed", [])
-            if SUDO_ALLOWED_WILDCARD in sudo_allowed:
-                sudo_set = frozenset({SUDO_ALLOWED_WILDCARD})
-            else:
-                sudo_set = frozenset(sudo_allowed)
-            return sudo_set, matched
-
-        return None
+        return match_rule_tokens(command, rules, target)
 
     def _is_command_allowed_by_rules(
-        self, command: str, rules: list[dict], target: str
+        self, command: str, rules: Sequence[dict], target: str
     ) -> frozenset[str] | None:
         """Check if any *rule* matching *target* allows *command*.
 
-        Handles base-command extraction and the ``"*"`` wildcard.
+        Delegates to :func:`match_rule_tokens` — token-prefix matching,
+        including the ``"*"`` wildcard and base-command extraction.
 
         Returns:
             The matched rule's resolved ``sudo_allowed`` set, or ``None`` when
@@ -690,11 +798,12 @@ class AuthorizationManager:
         return result[0]
 
     def _collect_commands_for_target(
-        self, rules: list[dict], target: str
+        self, rules: Sequence[dict], target: str
     ) -> set[str]:
-        """Collect all commands that apply to *target* from a rule list.
+        """Collect all command entries that apply to *target* from a rule list.
 
-        Returns a ``set`` of command strings.  If any matching rule has
+        Returns a ``set`` of the configured entry strings (multi-token
+        entries stay intact).  If any matching rule has
         ``commands=["*"]``, returns ``{"*"}`` immediately.
         """
         result: set[str] = set()

@@ -85,6 +85,31 @@ def split_command_segments(command: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def tokenize_command(command: str) -> list[str]:
+    """Tokenize *command* with POSIX shell rules for prefix matching.
+
+    Shared by the authorization matcher, the rule pre-tokenizer and the
+    sudoers generator so every consumer sees identical token boundaries
+    (whitespace, quoting, escaping) for the same string.
+
+    Args:
+        command: A raw command string or a configured allow-list entry.
+
+    Returns:
+        The tokens of *command*, or an empty list when *command* is empty
+        or cannot be tokenized (e.g. unbalanced quotes).  Callers treat an
+        empty result as "matches nothing": a command that cannot be parsed
+        is denied, and an allow-entry that cannot be parsed never grants
+        access (fail closed).
+    """
+    if not command:
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return []
+
+
 def segment_command(command_string: str) -> str:
     """Safely extract and validate the base command name from *command_string*.
 
