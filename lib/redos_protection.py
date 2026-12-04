@@ -9,8 +9,9 @@ backtracking (ReDoS) on operator-supplied ``block_patterns``:
 2. Safe compilation (:func:`compile_safe_pattern`) that sets the
    :data:`re.LIMITED_TIME` engine flag when it is available (Python 3.13+).
 3. A timeout-bounded matcher (:func:`safe_regex_search`) that runs
-   ``compiled.search()`` in a worker thread with a hard wall-clock limit as
-   a last-resort safety net.
+   ``compiled.search()`` on a shared bounded worker pool with a hard
+   wall-clock limit as a last-resort safety net; a match that exceeds the
+   limit is logged at WARNING so the fail-open behaviour is observable.
 
 These are best-effort heuristics; they are intentionally conservative.  The
 runtime timeout is the true guarantee that no single command evaluation can
@@ -19,11 +20,18 @@ block the authorization thread pool indefinitely.
 
 from __future__ import annotations
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeout
 
-from lib.constants import DEFAULT_REDOGS_TIMEOUT_SECONDS, REDOGS_DANGEROUS_PATTERNS
+from lib.constants import (
+    DEFAULT_REDOGS_TIMEOUT_SECONDS,
+    REDOGS_DANGEROUS_PATTERNS,
+    REDOGS_MATCH_EXECUTOR_MAX_WORKERS,
+    REDOGS_MATCH_EXECUTOR_THREAD_PREFIX,
+)
 
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Static analysis
@@ -88,6 +96,19 @@ def compile_safe_pattern(pattern: str, flags: int = 0) -> re.Pattern[str]:
 # Timeout-bounded matching
 # ---------------------------------------------------------------------------
 
+_MATCH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=REDOGS_MATCH_EXECUTOR_MAX_WORKERS,
+    thread_name_prefix=REDOGS_MATCH_EXECUTOR_THREAD_PREFIX,
+)
+"""Shared pool for timeout-bounded pattern matches.
+
+Built once at module import; worker threads spawn lazily on the first
+submit, so importing this module stays free of side effects.  Reusing one
+bounded pool removes the per-call ``ThreadPoolExecutor`` construction and,
+more importantly, bounds the number of workers a pathological pattern can
+occupy (CODE-005).
+"""
+
 
 def safe_regex_search(
     compiled: re.Pattern[str],
@@ -96,12 +117,13 @@ def safe_regex_search(
 ) -> re.Match[str] | None:
     """Run ``compiled.search(text)`` with a hard wall-clock *timeout*.
 
-    The underlying search executes in a single-worker thread.  If it does not
-    return within *timeout* seconds the search is abandoned and ``None`` is
-    returned (the caller treats this as "no match" -- the command is **not**
-    blocked by that pattern).  This is the safe default: a broken pattern
-    must not silently block commands; the operator sees it is not working and
-    repairs it.
+    The search runs on the shared :data:`_MATCH_EXECUTOR` worker pool.  If
+    it does not return within *timeout* seconds the search is abandoned and
+    ``None`` is returned (the caller treats this as "no match" -- the command
+    is **not** blocked by that pattern).  This is the safe default: a broken
+    pattern must not silently block commands.  Each timeout is logged at
+    WARNING so the operator can see that the pattern is not working and
+    repair it.
 
     Args:
         compiled: A pre-compiled (ideally via :func:`compile_safe_pattern`)
@@ -116,14 +138,20 @@ def safe_regex_search(
     def _run() -> re.Match[str] | None:
         return compiled.search(text)
 
-    executor = ThreadPoolExecutor(max_workers=1)
+    future = _MATCH_EXECUTOR.submit(_run)
     try:
-        future = executor.submit(_run)
-        try:
-            return future.result(timeout=timeout)
-        except _FuturesTimeout:
-            # Search did not finish in time -- treat as no match (safe default).
-            return None
-    finally:
-        # Never block the caller waiting for a possibly-hung pattern thread.
-        executor.shutdown(wait=False)
+        return future.result(timeout=timeout)
+    except _FuturesTimeout:
+        # Search did not finish in time -- treat as no match (safe default:
+        # a broken pattern must not block commands), but make the failure
+        # observable instead of failing silently.
+        logger.warning(
+            "Block pattern %r exceeded the %.2fs match timeout and was "
+            "skipped (treated as no match: the command was not blocked).",
+            compiled.pattern,
+            timeout,
+        )
+        # Drop a task that has not started yet; a running search is left to
+        # finish on its worker (the pool bounds how many can pile up).
+        future.cancel()
+        return None

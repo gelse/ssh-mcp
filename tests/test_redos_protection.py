@@ -17,6 +17,21 @@ from lib.constants import DEFAULT_REDOGS_TIMEOUT_SECONDS, REDOGS_DANGEROUS_PATTE
 from lib.redos_protection import check_redos_risk, compile_safe_pattern, safe_regex_search
 
 
+class _SleepingMatch:
+    """Fake compiled pattern whose ``.search`` sleeps past any sane timeout.
+
+    Mimics the two attributes ``safe_regex_search`` touches on its argument:
+    ``pattern`` (used for the timeout WARNING) and ``search`` (never returns
+    in time).
+    """
+
+    pattern = "(always-timeout)"
+
+    def search(self, text: str) -> None:  # pragma: no cover - never returns
+        time.sleep(10.0)
+        return None  # type: ignore[unreachable]
+
+
 # ---------------------------------------------------------------------------
 # Static analysis -- check_redos_risk
 # ---------------------------------------------------------------------------
@@ -119,13 +134,6 @@ class TestSafeRegexSearch:
         """A search that overruns the timeout returns None (no hang), and a
         hung worker thread never blocks the caller."""
 
-        class _SleepingMatch:
-            """Fake compiled pattern whose .search sleeps past the timeout."""
-
-            def search(self, text: str) -> None:  # pragma: no cover - never returns
-                time.sleep(10.0)
-                return None  # type: ignore[unreachable]
-
         start = time.monotonic()
         # type: ignore[arg-type] -- intentionally passing a fake pattern-like.
         result = safe_regex_search(
@@ -135,6 +143,34 @@ class TestSafeRegexSearch:
 
         assert result is None
         assert elapsed < 5.0  # returned promptly rather than blocking
+
+    def test_timeout_logs_warning(self, caplog) -> None:
+        """A timed-out match is logged at WARNING: fail-open must be visible."""
+
+        with caplog.at_level("WARNING", logger="lib.redos_protection"):
+            # type: ignore[arg-type] -- intentionally passing a fake pattern-like.
+            result = safe_regex_search(
+                _SleepingMatch(), "input", timeout=0.05  # type: ignore[arg-type]
+            )
+
+        assert result is None
+        assert "exceeded the 0.05s match timeout" in caplog.text
+        assert "(always-timeout)" in caplog.text
+
+    def test_does_not_build_an_executor_per_call(self, monkeypatch) -> None:
+        """Matching reuses the shared module pool (CODE-005): constructing a
+        ThreadPoolExecutor inside safe_regex_search must fail the test."""
+
+        def _forbid_executor(*args, **kwargs) -> None:
+            raise AssertionError(
+                "ThreadPoolExecutor must not be constructed per call"
+            )
+
+        monkeypatch.setattr(
+            "lib.redos_protection.ThreadPoolExecutor", _forbid_executor
+        )
+        compiled = compile_safe_pattern(r"\buname\b")
+        assert safe_regex_search(compiled, "uname -a") is not None
 
     def test_default_timeout_constant_is_positive(self) -> None:
         assert DEFAULT_REDOGS_TIMEOUT_SECONDS > 0

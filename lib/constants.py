@@ -357,6 +357,23 @@ static analysis in :mod:`lib.redos_protection` catches most dangerous
 patterns at config load before they ever reach runtime.
 """
 
+REDOGS_MATCH_EXECUTOR_MAX_WORKERS: int = 4
+"""Worker threads in the shared executor used by ``safe_regex_search``.
+
+One bounded pool is built at import time (threads spawn lazily on the first
+submit) and reused for every block-pattern match, instead of constructing —
+and abandoning — a single-use executor per call.  A worker occupied by a
+pathological pattern reduces throughput but never grows past this bound;
+remaining matches time out and fail open as usual (with a WARNING).
+"""
+
+REDOGS_MATCH_EXECUTOR_THREAD_PREFIX: str = "redos-match"
+"""Thread-name prefix for workers of the shared ReDoS match executor.
+
+Makes the pool's threads identifiable in thread dumps (``redos-match_0``,
+``redos-match_1``, …).
+"""
+
 REDOGS_DANGEROUS_PATTERNS: tuple[str, ...] = (
     r"\([^()]*[\*\+][^()]*\)[\*\+]",
     r"\([^()]+\|[^()]+\)[\*\+]",

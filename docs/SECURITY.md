@@ -209,10 +209,12 @@ backtracking). Three defense layers mitigate this:
    compiled with the engine's time-limited matching flag so the regex engine
    itself bounds matching time.
 3. **Hard timeout on match** — every block-pattern match runs through
-   `safe_regex_search()`, which executes the search on a single-worker thread and
-   aborts past a wall-clock timeout. On timeout the match is treated as **no
-   match** (i.e. the command is NOT blocked) so an attacker cannot force a block
-   or starve the executor.
+   `safe_regex_search()`, which executes the search on a shared bounded
+   worker pool (`REDOGS_MATCH_EXECUTOR_MAX_WORKERS` threads) and aborts past
+   a wall-clock timeout. On timeout the match is treated as **no match**
+   (i.e. the command is NOT blocked) so an attacker cannot force a block,
+   and the timeout is logged at **WARNING**, so a pattern that stops working
+   is visible to the operator instead of failing silently.
 
 ### 2. Dangerous Shell Patterns
 

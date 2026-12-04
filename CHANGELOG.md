@@ -39,6 +39,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Config API writes are now read-modify-write for secrets: missing or `""`
   keeps the stored credential, explicit `null` deletes it, any value
   replaces it.
+- Block-pattern matching reuses one shared bounded worker pool instead of
+  constructing (and abandoning) a thread pool per match, and a match that
+  exceeds its wall-clock timeout is now logged at WARNING with the offending
+  pattern — the fail-open behaviour is unchanged but no longer silent.
 
 ### Security
 
