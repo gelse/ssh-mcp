@@ -795,6 +795,9 @@ def _make_valid_config(servers: dict) -> dict:
             "sftp": {
                 "sandbox_root": "/tmp",
             },
+            "logging": {
+                "log_targets": [{"target": "stdout"}]
+            },
             # Disable rate limiting: the integration suite issues a very high
             # volume of /mcp requests from a single source IP (the Docker
             # bridge gateway), which would otherwise exhaust the shared 60-request
