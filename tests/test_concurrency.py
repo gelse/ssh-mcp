@@ -271,6 +271,15 @@ def test_concurrent_auth_checks_see_consistent_state_during_reload(
         exact target name and allows the command via ``"*"`` or an exact
         base-command match.
         """
+        import shlex
+        try:
+            actual = shlex.split(command)
+        except ValueError:
+            actual = command.split()
+        if not actual:
+            return False
+        import os as _os
+        actual = [_os.path.basename(actual[0])] + actual[1:]
         base = _extract_base_command(command)
         if not base:
             return False
@@ -279,8 +288,15 @@ def test_concurrent_auth_checks_see_consistent_state_during_reload(
             commands = rule.get("commands", [])
             if "*" not in targets and AUTH_TARGET not in targets:
                 continue
-            if "*" in commands or base in commands:
-                return True
+            for allowed in commands:
+                if allowed == "*":
+                    return True
+                try:
+                    allowed_tokens = shlex.split(allowed)
+                except ValueError:
+                    allowed_tokens = allowed.split()
+                if allowed_tokens and actual[:len(allowed_tokens)] == allowed_tokens:
+                    return True
         return False
 
     def _pattern_blocked(rules: "RulesSnapshot", command: str) -> bool:

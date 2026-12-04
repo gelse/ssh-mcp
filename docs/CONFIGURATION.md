@@ -134,7 +134,7 @@ rules in a `rules` list.
 | Field | Description |
 |-------|-------------|
 | `targets` | Target ids, or `*` for every target. Each id must exist in `ssh_targets`; prefixes such as `web-*` are not patterns and are rejected |
-| `commands` | Command names, or `*` for every command. Matched against the base name — the first token of the command with any path stripped — so `systemctl` allows `systemctl status ssh` |
+| `commands` | Command names, or `*` for every command. A single token (e.g. `systemctl`) matches any command whose base name is that token; multiple tokens (e.g. `btrfs filesystem show`) match only commands beginning with that exact token sequence, so `btrfs filesystem show` allows `btrfs filesystem show /mnt/sdc1` but not `btrfs filesystem usage` |
 | `sudo_allowed` | Names from this rule's `commands` that may run with `sudo`, or `*` for all of them. A name absent from `commands` is rejected |
 
 When `sudo=True` is passed to `ssh_execute_command`, the command's

@@ -276,7 +276,7 @@ class TestCollectSudoGrants:
                 default=[
                     {
                         "targets": ["*"],
-                        "commands": ["/usr/bin/docker", "docker ps"],
+                        "commands": ["/usr/bin/docker", "@invalid"],
                         "sudo_allowed": ["*"],
                     }
                 ]
@@ -285,7 +285,7 @@ class TestCollectSudoGrants:
         )
 
         assert result["commands"] == []
-        assert result["invalid"] == ["/usr/bin/docker", "docker ps"]
+        assert result["invalid"] == ["/usr/bin/docker", "@invalid"]
 
     def test_malformed_layers_do_not_raise(self):
         """Entries of the wrong shape are ignored."""

@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+import shlex
 from dataclasses import dataclass
 
 from lib.constants import PROTECTED_REDIRECT_TARGET_RE, SUDO_ALLOWED_WILDCARD
@@ -79,6 +80,20 @@ def _extract_base_command(command: str) -> str:
     from lib.command_security import segment_command
 
     return segment_command(command)
+
+
+def _tokenize_command(command: str) -> list[str]:
+    """Tokenize a command string for prefix matching of allowed commands.
+
+    Multi-part allowed commands (e.g. ``"btrfs filesystem show"``) are
+    matched as a token prefix of the actual command, so ``shlex`` tokenization
+    is used for both sides.  Falls back to whitespace splitting on a lexer
+    error so a malformed command still degrades gracefully.
+    """
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
 
 
 def _split_command_segments(command: str) -> list[str]:
@@ -277,13 +292,14 @@ class AuthorizationManager:
         default_rules = self._rules.default_rules
         logger.debug("Checking default rules for target '%s'", target)
         if (
-            sudo_match := self._is_command_allowed_by_rules(
+            _match := self._match_rule(
                 command, default_rules, target
             )
         ) is not None:
+            sudo_match, matched_cmd = _match
             if (
                 sudo
-                and base_cmd not in sudo_match
+                and matched_cmd not in sudo_match
                 and SUDO_ALLOWED_WILDCARD not in sudo_match
             ):
                 logger.info(
@@ -311,13 +327,14 @@ class AuthorizationManager:
         if api_entry is not None:
             logger.debug("API key matched: %s", api_entry["name"])
             if (
-                sudo_match := self._is_command_allowed_by_rules(
+                _match := self._match_rule(
                     command, api_entry["rules"], target
                 )
             ) is not None:
+                sudo_match, matched_cmd = _match
                 if (
                     sudo
-                    and base_cmd not in sudo_match
+                    and matched_cmd not in sudo_match
                     and SUDO_ALLOWED_WILDCARD not in sudo_match
                 ):
                     logger.info(
@@ -354,13 +371,14 @@ class AuthorizationManager:
         if net_entry is not None:
             logger.debug("Network matched: %s (%s)", net_entry["name"], net_entry["range"])
             if (
-                sudo_match := self._is_command_allowed_by_rules(
+                _match := self._match_rule(
                     command, net_entry["rules"], target
                 )
             ) is not None:
+                sudo_match, matched_cmd = _match
                 if (
                     sudo
-                    and base_cmd not in sudo_match
+                    and matched_cmd not in sudo_match
                     and SUDO_ALLOWED_WILDCARD not in sudo_match
                 ):
                     logger.info(
@@ -594,6 +612,62 @@ class AuthorizationManager:
                 return entry
         return None
 
+    def _match_rule(
+        self, command: str, rules: list[dict], target: str
+    ) -> tuple[frozenset[str], str] | None:
+        """Return ``(sudo_set, matched_command)`` when a rule allows *command*.
+
+        Allowed commands may be multi-part (e.g. ``"btrfs filesystem show"``);
+        such a command matches when its tokens form a prefix of the actual
+        command's tokens.  Returns ``None`` when no rule matches.
+        """
+
+        actual_tokens = _tokenize_command(command)
+        if not actual_tokens:
+            return None
+        # Strip leading path components from the first token so that
+        # "/usr/bin/ls -la" matches an allowed command of "ls".
+        import os as _os
+
+        actual_tokens = [_os.path.basename(actual_tokens[0])] + actual_tokens[1:]
+
+        base_cmd = _extract_base_command(command)
+        if not base_cmd:
+            return None
+
+        for rule in rules:
+            targets = rule.get("targets", [])
+            commands = rule.get("commands", [])
+
+            # Rule must apply to the requested target
+            if "*" not in targets and target not in targets:
+                continue
+
+            # Find a configured command that matches as a token prefix.
+            matched = None
+            for allowed in commands:
+                if not isinstance(allowed, str):
+                    continue
+                if allowed == SUDO_ALLOWED_WILDCARD:
+                    matched = SUDO_ALLOWED_WILDCARD
+                    break
+                allowed_tokens = _tokenize_command(allowed)
+                if allowed_tokens and actual_tokens[: len(allowed_tokens)] == allowed_tokens:
+                    matched = allowed
+                    break
+
+            if matched is None:
+                continue
+
+            sudo_allowed = rule.get("sudo_allowed", [])
+            if SUDO_ALLOWED_WILDCARD in sudo_allowed:
+                sudo_set = frozenset({SUDO_ALLOWED_WILDCARD})
+            else:
+                sudo_set = frozenset(sudo_allowed)
+            return sudo_set, matched
+
+        return None
+
     def _is_command_allowed_by_rules(
         self, command: str, rules: list[dict], target: str
     ) -> frozenset[str] | None:
@@ -610,26 +684,10 @@ class AuthorizationManager:
             ``None`` as "no match — fall through to the next layer" and any
             frozenset, including an empty one, as "rule matched".
         """
-        base_cmd = _extract_base_command(command)
-        if not base_cmd:
+        result = self._match_rule(command, rules, target)
+        if result is None:
             return None
-
-        for rule in rules:
-            targets = rule.get("targets", [])
-            commands = rule.get("commands", [])
-
-            # Rule must apply to the requested target
-            if "*" not in targets and target not in targets:
-                continue
-
-            # Wildcard command or exact base-command match
-            if "*" in commands or base_cmd in commands:
-                sudo_allowed = rule.get("sudo_allowed", [])
-                if SUDO_ALLOWED_WILDCARD in sudo_allowed:
-                    return frozenset({SUDO_ALLOWED_WILDCARD})
-                return frozenset(sudo_allowed)
-
-        return None
+        return result[0]
 
     def _collect_commands_for_target(
         self, rules: list[dict], target: str

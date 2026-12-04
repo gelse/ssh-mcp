@@ -145,8 +145,11 @@ def collect_sudo_grants(allowed_commands: dict, target: str) -> SudoGrants:
         for name in granted:
             if name == SUDO_ALLOWED_WILDCARD:
                 continue
-            if is_command_name(name):
-                commands.add(name)
+            # Multi-part allowed commands (e.g. "btrfs filesystem show")
+            # grant sudo on their underlying binary; reduce to the base name.
+            base_name = name.split()[0] if isinstance(name, str) else name
+            if is_command_name(base_name):
+                commands.add(base_name)
             else:
                 _append_once(invalid, name)
 
