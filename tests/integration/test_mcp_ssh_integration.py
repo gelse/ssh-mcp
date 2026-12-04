@@ -788,6 +788,13 @@ def _make_valid_config(servers: dict) -> dict:
         "settings": {
             "max_output_length": 50000,
             "command_timeout_max": 120,
+            # Restrict SFTP transfers to /tmp so every file-transfer test
+            # exercises sandbox enforcement (SEC-003).  FileTransferService
+            # is built once at startup, so sandbox_root only takes effect
+            # from this pre-boot seed, not from a hot-reload swap.
+            "sftp": {
+                "sandbox_root": "/tmp",
+            },
             # Disable rate limiting: the integration suite issues a very high
             # volume of /mcp requests from a single source IP (the Docker
             # bridge gateway), which would otherwise exhaust the shared 60-request
@@ -1328,6 +1335,125 @@ class TestFileTransfer:
         got = text.encode("utf-8")
         assert got == payload
         assert hashlib.md5(got).hexdigest() == hashlib.md5(payload).hexdigest()
+
+    # ------------------------------------------------------------------
+    # SEC-003 — sandbox enforced against paths resolved on the target
+    # ------------------------------------------------------------------
+
+    def test_ssh_upload_symlink_escape_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """An upload through a target-side symlink out of the sandbox fails.
+
+        ``sandbox_root`` is "/tmp" (seeded pre-boot in
+        ``_make_valid_config``).  The symlink lives on the SSH target only —
+        the mcp-ssh container has no such link — so only the target-side
+        ``SFTP realpath`` check (SEC-003) can catch the escape.
+        """
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "ln -sfn /etc /tmp/sec003_link"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_link/sec003_pwned.conf",
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected sandbox error, got: {text!r}"
+        assert error["error_type"] == "PathValidationError"
+        assert "invalid file path" in error["message"].lower()
+
+        # Nothing may have been written through the symlink.
+        exit_code, _ = ssh_container.exec_run(
+            ["bash", "-c", "test ! -e /etc/sec003_pwned.conf"]
+        )
+        assert exit_code == 0, "upload escaped the sandbox"
+
+    def test_ssh_download_symlink_escape_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """A download through a target-side symlink out of the sandbox fails."""
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "ln -sfn /etc /tmp/sec003_link"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_link/passwd",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected sandbox error, got: {text!r}"
+        assert error["error_type"] == "PathValidationError"
+        assert "root:" not in text, "download leaked content outside sandbox"
+
+    def test_ssh_upload_new_file_in_sandbox_allowed(self, mcp_url: str):
+        """A not-yet-existing destination in the sandbox still validates.
+
+        The target-side ``realpath`` cannot resolve the final component
+        (it does not exist yet), so this covers the nearest-existing-ancestor
+        fallback end to end.
+        """
+        remote_path = "/tmp/sec003_fresh_upload.txt"
+        payload = "fresh file\n"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": payload,
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {"server_name": "testbox", "remote_path": remote_path},
+        )
+        verify_file_contents(text, payload)
+
+    def test_ssh_upload_through_sandbox_symlink_allowed(
+        self, mcp_url: str, ssh_container
+    ):
+        """Symlinks that resolve *inside* the sandbox keep working."""
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c",
+             "mkdir -p /tmp/sec003_real && "
+             "chown testuser:testuser /tmp/sec003_real && "
+             "ln -sfn /tmp/sec003_real /tmp/sec003_oklink"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_oklink/payload.txt",
+                "content": "through symlink",
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        # The file landed at the symlink's target on the target host.
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "cat /tmp/sec003_real/payload.txt"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+        assert output.decode("utf-8", "replace") == "through symlink"
 
 
 class TestAuthorizationFlows:

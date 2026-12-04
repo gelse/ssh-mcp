@@ -35,6 +35,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- `sandbox_root` is now enforced against paths resolved **on the SSH
+  target**: the check used `os.path.realpath()` inside the mcp-ssh
+  process, which shares no filesystem with the target, so a target-side
+  symlink out of a restrictive sandbox was followed while the local
+  check passed (SEC-003). Both the path and the sandbox root are now
+  resolved with the SFTP `realpath` extension before any bytes move (with
+  an ancestor fallback for destinations that do not exist yet), the
+  transfer operates on the resolved path, and `docs/SECURITY.md` now
+  states honestly that the residual check-to-transfer TOCTOU remains and
+  that the default `sandbox_root: "/"` grants no containment.
 - Generated sudoers drop-ins no longer widen multi-token grants silently:
   an entry like `btrfs filesystem show` is still reduced to its base
   binary (sudoers cannot restrict arguments), but each reduction is now
