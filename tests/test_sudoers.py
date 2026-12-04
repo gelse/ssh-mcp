@@ -20,6 +20,8 @@ import pytest
 from lib.config import ConfigManager
 from lib.exceptions import SSHConnectionError
 from lib.ssh_operations import _build_resolve_script, resolve_command_paths
+from lib.auth import match_rule_tokens, normalize_rules
+from lib.command_security import tokenize_command
 from lib.sudoers import (
     collect_sudo_grants,
     is_command_name,
@@ -296,6 +298,93 @@ class TestCollectSudoGrants:
 
         assert result["commands"] == []
 
+    def test_multitoken_grant_reduced_and_reported_broadened(self):
+        """A multi-token entry grants its base binary and is flagged."""
+        result = collect_sudo_grants(
+            _allowed_commands(
+                default=[
+                    {
+                        "targets": ["web"],
+                        "commands": [
+                            "btrfs filesystem show",
+                            "btrfs filesystem usage",
+                            "ls",
+                        ],
+                        "sudo_allowed": [
+                            "btrfs filesystem show",
+                            "btrfs filesystem usage",
+                            "ls",
+                        ],
+                    }
+                ]
+            ),
+            "web",
+        )
+
+        assert result["commands"] == ["btrfs", "ls"]
+        assert result["broadened"] == [
+            ("btrfs filesystem show", "btrfs"),
+            ("btrfs filesystem usage", "btrfs"),
+        ]
+        assert result["invalid"] == []
+
+    def test_broadened_pair_reported_once_across_layers(self):
+        """The same multi-token grant from two layers is reported once."""
+        rule = {
+            "targets": ["web"],
+            "commands": ["btrfs filesystem show"],
+            "sudo_allowed": ["btrfs filesystem show"],
+        }
+        result = collect_sudo_grants(
+            {"default": [rule], "api_keys": [{"name": "k", "rules": [rule]}]},
+            "web",
+        )
+
+        assert result["commands"] == ["btrfs"]
+        assert result["broadened"] == [("btrfs filesystem show", "btrfs")]
+
+    def test_quoted_entry_tokenizes_like_the_matcher(self):
+        """collect_sudo_grants and the auth matcher tokenize entries alike."""
+        entry = '"docker" ps'
+        result = collect_sudo_grants(
+            _allowed_commands(
+                default=[
+                    {
+                        "targets": ["web"],
+                        "commands": [entry],
+                        "sudo_allowed": [entry],
+                    }
+                ]
+            ),
+            "web",
+        )
+
+        # Both sides go through the shared tokenizer: quotes collapse the
+        # same way, so the reduction lands on the base the matcher saw.
+        assert tokenize_command(entry) == ["docker", "ps"]
+        assert result["commands"] == ["docker"]
+        assert result["broadened"] == [(entry, "docker")]
+
+        rules = normalize_rules([{"targets": ["web"], "commands": [entry]}])
+        matched = match_rule_tokens(f"{entry} -a", rules, "web")
+        assert matched is not None
+        _matched_commands, matched_cmd = matched
+        assert matched_cmd == entry
+
+    def test_empty_command_entry_is_reported_invalid(self):
+        """An empty entry is invalid rather than crashing the collector."""
+        result = collect_sudo_grants(
+            _allowed_commands(
+                default=[
+                    {"targets": ["web"], "commands": [""], "sudo_allowed": [""]}
+                ]
+            ),
+            "web",
+        )
+
+        assert result["commands"] == []
+        assert result["invalid"] == [""]
+
 
 # ---------------------------------------------------------------------------
 # Naming
@@ -421,6 +510,22 @@ class TestRenderSudoers:
 
         assert content.endswith("\n")
         assert not content.endswith("\n\n")
+
+    def test_broadened_grants_are_commented(self):
+        """Each reduced multi-token grant carries an explanatory comment."""
+        content = self._render(
+            resolved=[("btrfs", "/usr/bin/btrfs")],
+            broadened=[("btrfs filesystem show", "btrfs")],
+        )
+
+        assert (
+            "# note: grant 'btrfs filesystem show' applies to any "
+            "argument of 'btrfs' on this host" in content
+        )
+        assert "deploy ALL = (root) NOPASSWD: /usr/bin/btrfs\n" in content
+
+        # No broadened list, no note.
+        assert "# note:" not in self._render()
 
 
 # ---------------------------------------------------------------------------

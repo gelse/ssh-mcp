@@ -19,6 +19,7 @@ import datetime as _dt
 import re
 from collections.abc import Iterable
 
+from lib.command_security import tokenize_command
 from lib.constants import (
     SUDOERS_COMMAND_NAME_PATTERN,
     SUDOERS_DROPIN_DIR,
@@ -68,6 +69,14 @@ def _append_once(target: list[str], value: str) -> None:
         target.append(value)
 
 
+def _append_once_pair(
+    target: list[tuple[str, str]], value: tuple[str, str]
+) -> None:
+    """Append the ``(entry, base)`` *value* to *target* unless present."""
+    if value not in target:
+        target.append(value)
+
+
 def is_command_name(name: str) -> bool:
     """Return ``True`` when *name* is a bare command name we can look up.
 
@@ -103,18 +112,28 @@ def collect_sudo_grants(allowed_commands: dict, target: str) -> SudoGrants:
     rule that grants sudo for ``commands: ["*"]`` is not emitted at all — the
     file never hands out unrestricted root — and is reported in ``skipped``.
 
+    Multi-token entries (``"btrfs filesystem show"``) are reduced to their
+    base binary with the shared :func:`lib.command_security.tokenize_command`,
+    so the reduction always agrees with the authorization matcher.  sudoers
+    cannot restrict arguments (see :func:`render_sudoers`), which makes a
+    reduced grant *broader* than the runtime check; every such entry is
+    reported in ``broadened`` as an ``(entry, base)`` pair so callers and
+    the generated file can say so.
+
     Args:
         allowed_commands: The ``allowed_commands`` section of the config.
         target: The target identifier the file is generated for.
 
     Returns:
-        ``commands`` (sorted, de-duplicated), ``skipped`` (labels of rules
-        omitted for granting sudo on every command) and ``invalid`` (configured
-        values that are not plausible command names).
+        ``commands`` (sorted, de-duplicated base names), ``skipped`` (labels
+        of rules omitted for granting sudo on every command), ``invalid``
+        (configured values that are not plausible command names) and
+        ``broadened`` (multi-token grants reduced to a wider base grant).
     """
     commands: set[str] = set()
     skipped: list[str] = []
     invalid: list[str] = []
+    broadened: list[tuple[str, str]] = []
 
     for label, rule in _iter_rules(allowed_commands):
         targets = rule.get("targets")
@@ -145,11 +164,17 @@ def collect_sudo_grants(allowed_commands: dict, target: str) -> SudoGrants:
         for name in granted:
             if name == SUDO_ALLOWED_WILDCARD:
                 continue
-            # Multi-part allowed commands (e.g. "btrfs filesystem show")
-            # grant sudo on their underlying binary; reduce to the base name.
-            base_name = name.split()[0] if isinstance(name, str) else name
+            # Multi-token entries (e.g. "btrfs filesystem show") cannot be
+            # expressed as a sudoers argument restriction, so the grant is
+            # reduced to the base binary — wider than the runtime check.
+            # The shared tokenizer keeps the reduction identical to what
+            # the authorization matcher tokenizes (quoted forms included).
+            tokens = tokenize_command(name)
+            base_name = tokens[0] if tokens else ""
             if is_command_name(base_name):
                 commands.add(base_name)
+                if len(tokens) > 1:
+                    _append_once_pair(broadened, (name, base_name))
             else:
                 _append_once(invalid, name)
 
@@ -157,6 +182,7 @@ def collect_sudo_grants(allowed_commands: dict, target: str) -> SudoGrants:
         "commands": sorted(commands),
         "skipped": skipped,
         "invalid": invalid,
+        "broadened": broadened,
     }
 
 
@@ -186,13 +212,17 @@ def render_sudoers(
     resolved: list[tuple[str, str]],
     unresolved: list[str],
     skipped: list[str],
+    broadened: Iterable[tuple[str, str]] = (),
     generated_at: _dt.datetime | None = None,
 ) -> str:
     """Render the sudoers drop-in document.
 
     Each command specification is a bare absolute path, with no argument
     pattern.  A spec without a pattern permits every argument, which is what
-    the config means by granting a command name.  A trailing ``*`` would read
+    the config means by granting a single command name — but a multi-token
+    grant reduced to its base binary is *broader* than the runtime check,
+    so every ``(entry, base)`` pair in *broadened* is written out as a
+    ``# note:`` comment before the grant line.  A trailing ``*`` would read
     the same to classic sudo but is fatal to sudo-rs before 0.2.9, which does
     not implement the argument wildcard and then never matches the line — so
     the pattern is omitted rather than written out.  sudoers has no
@@ -207,6 +237,8 @@ def render_sudoers(
         resolved: ``(command, path)`` pairs, in the order to render.
         unresolved: Command names that have no usable path on the host.
         skipped: Labels of rules omitted for granting sudo on everything.
+        broadened: ``(entry, base)`` pairs of multi-token grants reduced to
+            a wider base grant; each becomes a comment in the file.
         generated_at: Timestamp for the header; defaults to UTC now.
 
     Returns:
@@ -239,6 +271,12 @@ def render_sudoers(
 
     for label in skipped:
         lines.append(f"# skipped: {label}")
+
+    for entry, base in broadened:
+        lines.append(
+            f"# note: grant '{entry}' applies to any argument of "
+            f"'{base}' on this host"
+        )
 
     if unresolved:
         joined = ", ".join(unresolved)

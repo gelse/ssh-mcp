@@ -55,7 +55,8 @@ class AuthResult:
     # True when a sudo=True check was permitted by the matched rule.
     sudo_allowed: bool = False
     # True when sudo was requested but the matched rule does not list the
-    # base command in sudo_allowed (matched_via gains a " (sudo)" suffix).
+    # matched command entry in sudo_allowed (matched_via gains a " (sudo)"
+    # suffix).
     sudo_denied: bool = False
 
 
@@ -394,8 +395,9 @@ class AuthorizationManager:
             api_key: Raw API key from the ``Authorization`` header.
                      ``None`` means "no API key provided".
             sudo: When ``True``, the command runs under ``sudo``: the first
-                  matching rule's ``sudo_allowed`` list must contain the base
-                  command (or the ``"*"`` wildcard) for the command to be
+                  matching rule's ``sudo_allowed`` list must contain the
+                  matched entry — the configured token sequence that allowed
+                  the command (or the ``"*"`` wildcard) for the command to be
                   permitted.  Chained segments inherit this flag.
 
         Returns:

@@ -141,6 +141,11 @@ class SudoGrants(TypedDict):
     invalid: list[str]
     """Configured values that are not plausible command names."""
 
+    broadened: list[tuple[str, str]]
+    """``(entry, base)`` pairs: multi-token grants reduced to their base
+    binary, which widens them in the generated file (sudoers cannot
+    restrict arguments)."""
+
 
 class SudoersCommand(TypedDict):
     """One command of a generated sudoers file, with its resolved path."""

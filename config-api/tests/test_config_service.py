@@ -2509,3 +2509,51 @@ class TestGenerateSudoers:
 
         assert doc["skipped"] == ["default: sudo for every command"]
         assert doc["content"] == ""
+
+    def test_multitoken_grant_is_reported_in_notes(
+        self, tmp_path: Path
+    ) -> None:
+        """A reduced multi-token grant lands in notes and in the file."""
+        from config_api.config_service import ConfigService
+
+        cfg = _minimal_config()
+        cfg["allowed_commands"] = {
+            "default": [
+                {
+                    "targets": ["*"],
+                    "commands": ["btrfs filesystem show"],
+                    "sudo_allowed": ["btrfs filesystem show"],
+                }
+            ],
+            "api_keys": [],
+            "networks": [],
+        }
+        _write_config(tmp_path / DEFAULT_CONFIG_FILENAME, cfg)
+        svc_inst = ConfigService(config_dir=str(tmp_path))
+        svc_inst._ssh_client_manager = MagicMock()
+        svc_inst._ssh_config_manager = MagicMock()
+        fake_ops = MagicMock()
+        fake_ops.resolve_command_paths.return_value = {
+            "btrfs": "/usr/bin/btrfs"
+        }
+
+        with patch(
+            "config_api.config_service._ssh_operations_module", fake_ops
+        ):
+            doc = svc_inst.generate_sudoers("test-server")
+
+        assert doc["resolved"] == [
+            {"command": "btrfs", "path": "/usr/bin/btrfs"}
+        ]
+        assert doc["unresolved"] == []
+        assert any(
+            "Sudo grant 'btrfs filesystem show' is reduced to 'btrfs'" in n
+            for n in doc["notes"]
+        )
+        assert (
+            "# note: grant 'btrfs filesystem show' applies to any argument "
+            "of 'btrfs' on this host" in doc["content"]
+        )
+        assert (
+            "admin ALL = (root) NOPASSWD: /usr/bin/btrfs\n" in doc["content"]
+        )

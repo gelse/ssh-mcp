@@ -148,6 +148,8 @@ All rules are compiled once into an immutable, frozen `RulesSnapshot`
 (`block_patterns`, `default` rules, API-key rules, and network rules) and swapped
 atomically as a single reference assignment on reload. A reader therefore never
 observes a partially-updated rule set, even while the config is being hot-reloaded.
+Rule commands are pre-tokenized into per-rule token sequences at the same build
+point, so the hot path only tokenizes the incoming command once per segment.
 
 The whole chain evaluates one **target** — the tool call's `server_name`
 argument, which must be a key in `ssh_targets`. Rules match it under `targets`,
@@ -243,6 +245,14 @@ Command parsing uses [`shlex.split()`] for POSIX-compliant tokenization,
 preventing whitespace normalization attacks. The extracted command basename
 is validated against a character whitelist (`[a-zA-Z0-9][a-zA-Z0-9_-]*`).
 
+Allow-list entries and `sudo_allowed` names are parsed with the same
+tokenizer — the shared `tokenize_command()` helper in
+[`lib/command_security.py`](../lib/command_security.py) — so quoting is
+interpreted identically on both sides of a match, and a command or an entry
+that cannot be parsed yields no tokens at all and therefore never matches
+(fail closed: there is no whitespace-splitting fallback). Rule entries are
+tokenized once when the snapshot is built, not once per call.
+
 [`shlex.split()`]: https://docs.python.org/3/library/shlex.html#shlex.split
 
 ## Sudo Command Handling
@@ -290,10 +300,12 @@ Beyond the target-wide `commands` allow-list, each rule may carry an
 optional `sudo_allowed` list that controls which of the rule's commands may
 be executed with `sudo=True`:
 
-- **Semantics** — `sudo_allowed` is a list of command names, each of which
-  must also appear in the same rule's `commands` list.  When a call sets
-  `sudo=True`, the matched rule's `sudo_allowed` list must contain the
-  command's base name for the command to be permitted.
+- **Semantics** — `sudo_allowed` is a list of command entries, each of
+  which must also appear in the same rule's `commands` list.  When a call
+  sets `sudo=True`, the matched rule's `sudo_allowed` list must contain the
+  *matched entry* — the configured token sequence that allowed the command
+  (e.g. `btrfs filesystem show`, not merely `btrfs`) — for the command to
+  be permitted.
 - **Wildcard** — the special entry `"*"` (see
   [`SUDO_ALLOWED_WILDCARD`](../lib/constants.py)) permits every command in
   the rule to run with sudo.
@@ -323,9 +335,19 @@ the Config API's authentication — it never runs during a tool call.
 
 - **Root-equivalent grants** — every entry names a bare absolute path with
   no argument pattern (`/usr/bin/docker`), which permits any arguments.
-  sudoers matches the whole command line while the rule matches the base
-  name only, so a grant for `docker`, `systemctl` or `ha` is
-  root-equivalent for that binary; the dialog says so.
+  sudoers matches the whole command line while the runtime rule matches
+  only the configured token prefix, so a grant for `docker`, `systemctl`
+  or `ha` is root-equivalent for that binary; the dialog says so.
+- **Multi-token grants are reduced — and reported** — sudoers cannot
+  express "only this argument prefix": a trailing `*` is not implemented
+  by sudo-rs before 0.2.9, and sudoers has no line-continuation for a
+  narrower form. An entry such as `btrfs filesystem show` is therefore
+  reduced to its base binary (`/usr/bin/btrfs`), which is *broader* than
+  the runtime check. Every such reduction is reported: the response
+  `notes` carry one line per entry, and the generated file carries a
+  matching `# note:` comment (`collect_sudo_grants()` tracks them in its
+  `broadened` list). This breadth is a known limitation for operators to
+  weigh, not a silent widening.
 - **No unrestricted rules** — a rule with `commands: ["*"]` and
   `sudo_allowed: ["*"]` is skipped and reported, so the generated file never
   contains `ALL`.
