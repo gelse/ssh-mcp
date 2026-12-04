@@ -162,11 +162,25 @@ class TestSFTPSettingsModel:
         sftp = SFTPSettingsModel()
         assert sftp.sandbox_root is None
         assert sftp.max_path_length is None
+        assert sftp.upload_allowed_prefixes is None
 
     def test_valid(self) -> None:
         sftp = SFTPSettingsModel(sandbox_root="/tmp/sftp", max_path_length=1024)
         assert sftp.sandbox_root == "/tmp/sftp"
         assert sftp.max_path_length == 1024
+
+    def test_upload_allowed_prefixes_valid(self) -> None:
+        sftp = SFTPSettingsModel(upload_allowed_prefixes=["/tmp", "/home"])
+        assert sftp.upload_allowed_prefixes == ["/tmp", "/home"]
+
+    def test_upload_allowed_prefixes_empty_valid(self) -> None:
+        """An empty list disables the policy and must round-trip."""
+        sftp = SFTPSettingsModel(upload_allowed_prefixes=[])
+        assert sftp.upload_allowed_prefixes == []
+
+    def test_upload_allowed_prefixes_non_list_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            SFTPSettingsModel(upload_allowed_prefixes="/tmp")
 
     def test_max_path_length_zero_rejected(self) -> None:
         with pytest.raises(ValidationError):

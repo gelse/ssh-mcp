@@ -407,6 +407,17 @@ Protects against excessively long paths that could trigger filesystem
 or SFTP protocol edge cases.  Set to 0 to disable the length check.
 """
 
+DEFAULT_UPLOAD_ALLOWED_PREFIXES: tuple[str, ...] = ("/tmp", "/home")
+"""Default ``settings.sftp.upload_allowed_prefixes``.
+
+Upload destinations must live under one of these prefixes, matched on
+path-component boundaries (``/tmp`` never matches ``/tmpfoo``).  An empty
+tuple disables the upload destination policy entirely; ``("/",)`` allows
+every absolute path.  Downloads are never subject to this policy.  Like
+the other ``settings.sftp`` keys, a change only takes effect on restart
+(the ``FileTransferService`` is built once at startup).
+"""
+
 # =============================================================================
 # Path-Security Constants
 # =============================================================================

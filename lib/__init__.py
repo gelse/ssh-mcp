@@ -116,6 +116,7 @@ from lib.exceptions import (
     ShutdownError,
     SSHAuthenticationError,
     SSHConnectionError,
+    UploadPrefixError,
 )
 from lib.file_transfer import FileTransferService
 from lib.rate_limiter import RateLimiter, RateLimitMiddleware
@@ -201,6 +202,7 @@ __all__ = [
     "FileTransferService",
     "FileTransferError",
     "PathValidationError",
+    "UploadPrefixError",
     "MCPSSHError",
     "ConfigError",
     "ConfigMigrationError",

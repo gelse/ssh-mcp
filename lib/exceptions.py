@@ -153,6 +153,17 @@ class PathValidationError(FileTransferError):
     DEFAULT_USER_MESSAGE: str = "Invalid file path"
 
 
+class UploadPrefixError(PathValidationError):
+    """Raised when an upload destination is outside the allowed prefixes.
+
+    Subclasses :class:`PathValidationError` so transfer-level handlers keep
+    working, while giving tool responses a distinct ``error_type`` for the
+    ``settings.sftp.upload_allowed_prefixes`` policy (SEC-004).
+    """
+
+    DEFAULT_USER_MESSAGE: str = "Upload destination not allowed"
+
+
 class RateLimitError(MCPSSHError):
     """Raised when a rate-limit threshold is exceeded."""
 

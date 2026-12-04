@@ -218,9 +218,10 @@ See [Observability](OBSERVABILITY.md) for log target configuration.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `sftp.sandbox_root` | str | `"/"` | Containment root for transfers, resolved on the SSH target (`"/"` = no containment) |
+| `sftp.upload_allowed_prefixes` | list | `["/tmp", "/home"]` | Upload destinations must fall under one prefix, matched on path-component boundaries; `[]` disables the policy, `["/"]` allows everything (uploads only) |
 | `sftp.max_path_length` | int | `4096` | Max remote path length (bytes) |
 
-Both SFTP keys are read once at server start (the file-transfer service is
+All SFTP keys are read once at server start (the file-transfer service is
 built during startup), so restart mcp-ssh after changing them — a config
 hot-reload alone does not apply them.
 

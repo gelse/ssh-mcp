@@ -49,6 +49,7 @@ from lib.constants import (
     DEFAULT_TRUSTED_PROXIES,
     DEFAULT_MAX_SFTP_PATH_LENGTH,
     DEFAULT_SFTP_SANDBOX_ROOT,
+    DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     DEFAULT_WATCHER_DEBOUNCE_SECONDS,
     DEFAULT_WATCHER_INTERVAL_SECONDS,
     LATEST_CONFIG_VERSION,
@@ -1602,6 +1603,29 @@ class ConfigManager:
                 "'settings.sftp.max_path_length' must be a non-negative integer",
                 field="settings.sftp.max_path_length",
             )
+        upload_prefixes_raw = sftp_raw.get(
+            "upload_allowed_prefixes", list(DEFAULT_UPLOAD_ALLOWED_PREFIXES)
+        )
+        if not isinstance(upload_prefixes_raw, list):
+            raise ConfigValidationError(
+                "'settings.sftp.upload_allowed_prefixes' must be a list of "
+                "absolute paths",
+                field="settings.sftp.upload_allowed_prefixes",
+            )
+        upload_allowed_prefixes: list[str] = []
+        for entry in upload_prefixes_raw:
+            if (
+                not isinstance(entry, str)
+                or not entry
+                or "\x00" in entry
+                or not os.path.isabs(entry)
+            ):
+                raise ConfigValidationError(
+                    "'settings.sftp.upload_allowed_prefixes' entries must be "
+                    "non-empty absolute paths",
+                    field="settings.sftp.upload_allowed_prefixes",
+                )
+            upload_allowed_prefixes.append(os.path.normpath(entry))
 
         return {
             "version": version,
@@ -1627,6 +1651,7 @@ class ConfigManager:
                 "sftp": {
                     "sandbox_root": sandbox_root,
                     "max_path_length": max_path_length,
+                    "upload_allowed_prefixes": upload_allowed_prefixes,
                 },
                 "logging": logging_validated,
                 "rate_limit": {

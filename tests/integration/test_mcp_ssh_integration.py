@@ -794,6 +794,12 @@ def _make_valid_config(servers: dict) -> dict:
             # from this pre-boot seed, not from a hot-reload swap.
             "sftp": {
                 "sandbox_root": "/tmp",
+                # Upload destination policy (SEC-004).  FileTransferService is
+                # built once at startup, so this list only takes effect from
+                # the pre-boot seed, not from a hot-reload swap.  It matches
+                # the shipped default; the point of seeding it is to make the
+                # policy explicit for the file-transfer tests below.
+                "upload_allowed_prefixes": ["/tmp", "/home"],
             },
             "logging": {
                 "log_targets": [{"target": "stdout"}]
@@ -1457,6 +1463,92 @@ class TestFileTransfer:
         )
         assert exit_code == 0, output.decode("utf-8", "replace")
         assert output.decode("utf-8", "replace") == "through symlink"
+
+    # ------------------------------------------------------------------
+    # SEC-004 — upload destination prefixes (settings.sftp.
+    # upload_allowed_prefixes, default ["/tmp", "/home"]).  The raw-path
+    # layer runs before the sandbox check in FileTransferService._validate_path,
+    # so an out-of-policy path is attributed to UploadPrefixError here.
+    # ------------------------------------------------------------------
+
+    def test_ssh_upload_outside_prefix_policy_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """An upload outside every allowed prefix fails with UploadPrefixError.
+
+        ``/var/tmp`` is writable on the target, so only policy — not
+        permissions — can block this destination.  The raw-path prefix layer
+        (SEC-004) rejects it before the /tmp sandbox check (SEC-003) is
+        reached, which is what the ``error_type`` assertion pins down.
+        """
+        remote_path = "/var/tmp/sec004_pwned.txt"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected prefix error, got: {text!r}"
+        assert error["error_type"] == "UploadPrefixError"
+        assert error["message"] == "Upload destination not allowed"
+        assert error["retryable"] is False
+
+        # Nothing may have been written.
+        exit_code, _ = ssh_container.exec_run(
+            ["bash", "-c", "test ! -e /var/tmp/sec004_pwned.txt"]
+        )
+        assert exit_code == 0, "upload bypassed the prefix policy"
+
+    def test_ssh_upload_prefix_boundary_near_miss_rejected(
+        self, mcp_url: str
+    ):
+        """A path sharing a prefix string but not a path component fails.
+
+        ``/tmpfoo`` starts with the characters ``/tmp`` but is not under the
+        ``/tmp`` directory; matching must be component-boundary aware.
+        """
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmpfoo/sec004.txt",
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected prefix error, got: {text!r}"
+        assert error["error_type"] == "UploadPrefixError"
+
+    def test_ssh_upload_within_default_prefix_allowed(
+        self, mcp_url: str
+    ):
+        """A destination under an allowed prefix still uploads and roundtrips."""
+        remote_path = "/tmp/sec004_allowed.txt"
+        payload = "in policy\n"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": payload,
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {"server_name": "testbox", "remote_path": remote_path},
+        )
+        verify_file_contents(text, payload)
 
 
 class TestAuthorizationFlows:

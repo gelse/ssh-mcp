@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import urllib.parse
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -15,9 +15,14 @@ from lib.constants import (
     DEFAULT_MAX_FILE_SIZE_BYTES,
     DEFAULT_MAX_SFTP_PATH_LENGTH,
     DEFAULT_SFTP_SANDBOX_ROOT,
+    DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     DANGEROUS_UNICODE_PATH_CHARS,
 )
-from lib.exceptions import FileTransferError, PathValidationError
+from lib.exceptions import (
+    FileTransferError,
+    PathValidationError,
+    UploadPrefixError,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -50,6 +55,7 @@ class FileTransferService:
         max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES,
         sandbox_root: str = DEFAULT_SFTP_SANDBOX_ROOT,
         max_path_length: int = DEFAULT_MAX_SFTP_PATH_LENGTH,
+        upload_allowed_prefixes: Sequence[str] = DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     ):
         """Initialize the file transfer service.
 
@@ -63,12 +69,24 @@ class FileTransferService:
             max_path_length: Maximum allowed length for SFTP remote paths
                 in bytes.  Set to 0 to disable the length check.  Defaults
                 to 4096.
+            upload_allowed_prefixes: Destination prefixes that **uploads**
+                must stay under (downloads are never subject to this
+                policy).  Matched on path-component boundaries both
+                textually (local first pass) and against target-resolved
+                paths (authoritative).  An empty sequence disables the
+                policy; ``("/",)`` allows every absolute path.  Defaults
+                to ``("/tmp", "/home")``.
         """
         self.max_file_size_bytes = max_file_size_bytes
         self.max_path_length = max_path_length
         # Resolve the sandbox root once so that symlinks in the sandbox
         # directory itself don't affect enforcement.
         self._sandbox_root = os.path.realpath(sandbox_root)
+        # Normalized once here; the config validator normalizes as well,
+        # but the service can be constructed directly (tests, embedding).
+        self._upload_allowed_prefixes: Tuple[str, ...] = tuple(
+            os.path.normpath(prefix) for prefix in upload_allowed_prefixes
+        )
 
     # ------------------------------------------------------------------
     # Path validation helpers
@@ -99,11 +117,122 @@ class FileTransferService:
         """Return ``True`` if *remote_path* contains dangerous Unicode chars."""
         return bool(_DANGEROUS_UNICODE_RE.search(remote_path))
 
+    @staticmethod
+    def _matches_prefix(path: str, prefix: str) -> bool:
+        """Component-boundary prefix match.
+
+        ``/tmp`` matches ``/tmp`` and ``/tmp/x`` but never ``/tmpfoo``.
+        A prefix of ``"/"`` matches every absolute path.
+
+        Args:
+            path: Absolute path to test.
+            prefix: Normalized absolute prefix (no trailing separator
+                except for the filesystem root).
+
+        Returns:
+            ``True`` when *path* lies under *prefix* on component boundary.
+        """
+        if prefix == os.sep:
+            return True
+        return path == prefix or path.startswith(prefix + os.sep)
+
+    def _upload_policy_enabled(self) -> bool:
+        """Return whether the upload destination prefix policy is active.
+
+        The policy is inactive when no prefixes are configured (explicitly
+        disabled) or when ``"/"`` is among them (allows everything).
+        """
+        return bool(self._upload_allowed_prefixes) and (
+            os.sep not in self._upload_allowed_prefixes
+        )
+
+    def _enforce_upload_prefix_local(self, remote_path: str) -> None:
+        """Cheap textual prefix check for upload destinations (local pass).
+
+        Runs on the normalized path inside :meth:`_validate_path` so a
+        destination outside the policy is rejected before any SFTP
+        connection is opened.  The authoritative check resolves the path
+        and the prefixes on the SSH target in
+        :meth:`_enforce_upload_prefix_remote`.
+
+        Args:
+            remote_path: The normalized absolute upload path.
+
+        Raises:
+            UploadPrefixError: If the path lies outside every allowed
+                prefix.
+        """
+        for prefix in self._upload_allowed_prefixes:
+            if self._matches_prefix(remote_path, prefix):
+                return
+        raise UploadPrefixError(
+            f"Upload path '{remote_path}' is outside the allowed upload "
+            f"prefixes {list(self._upload_allowed_prefixes)}"
+        )
+
+    def _enforce_upload_prefix_remote(
+        self, sftp: paramiko.SFTPClient, remote_path: str, transfer_path: str
+    ) -> str:
+        """Enforce the upload prefix policy against target-resolved paths.
+
+        Symlinks on the SSH target can move a path that is textually under
+        ``/tmp`` (or a prefix) elsewhere, so the authoritative check
+        resolves both the destination and every configured prefix **on the
+        target** with SFTP ``realpath`` and repeats the component-boundary
+        match there.  Resolving the prefixes on the target keeps a
+        symlinked ``/tmp`` or ``/home`` from causing false rejections.
+
+        Args:
+            sftp: An open SFTP session on the target host.
+            remote_path: The locally validated, normalized upload path.
+            transfer_path: The path the transfer would otherwise operate
+                on (the sandbox-resolved path from
+                :meth:`_validate_remote_path`).
+
+        Returns:
+            The target-resolved path to transfer to when the policy is
+            active, otherwise *transfer_path* unchanged.  The transfer
+            then operates on the resolved path, never re-walking a
+            symlink swapped in after validation.
+
+        Raises:
+            UploadPrefixError: If the target-resolved path lies outside
+                every target-resolved prefix, or if a resolution result is
+                not an absolute path.
+        """
+        if not self._upload_policy_enabled():
+            return transfer_path
+
+        real_path = self._normalize_remote_path(sftp, remote_path)
+        if not os.path.isabs(real_path):
+            raise UploadPrefixError(
+                f"Upload path '{remote_path}' did not resolve to an "
+                f"absolute path on the target host"
+            )
+
+        resolved_prefixes: list[str] = []
+        for prefix in self._upload_allowed_prefixes:
+            real_prefix = self._normalize_remote_path(sftp, prefix)
+            if not os.path.isabs(real_prefix):
+                raise UploadPrefixError(
+                    f"Upload prefix '{prefix}' did not resolve to an "
+                    f"absolute path on the target host"
+                )
+            resolved_prefixes.append(real_prefix)
+            if self._matches_prefix(real_path, real_prefix):
+                return real_path
+
+        raise UploadPrefixError(
+            f"Upload path '{remote_path}' resolves to '{real_path}' on the "
+            f"target host, outside the allowed upload prefixes "
+            f"{resolved_prefixes}"
+        )
+
     # ------------------------------------------------------------------
     # Core validation
     # ------------------------------------------------------------------
 
-    def _validate_path(self, remote_path: str) -> str:
+    def _validate_path(self, remote_path: str, upload: bool = False) -> str:
         """Validate and normalize a remote file path.
 
         Checks (in order):
@@ -118,6 +247,11 @@ class FileTransferService:
            exactly ``.``, ``..``, or start with ``~``.
         6. After :func:`os.path.normpath`, the result must be absolute
            (start with ``/``).
+        6a. **Uploads only:** the normalized path must lie under one of
+           ``settings.sftp.upload_allowed_prefixes`` (component-boundary
+           match; see :meth:`_enforce_upload_prefix_local`).  The
+           authoritative target-resolved repeat runs in
+           :meth:`_enforce_upload_prefix_remote`.
         7. The :func:`os.path.realpath`-resolved path must start with the
            configured sandbox root.  This is only a cheap **local** first
            pass: symlinks are resolved in the mcp-ssh process, which has no
@@ -128,12 +262,17 @@ class FileTransferService:
 
         Args:
             remote_path: The remote file path to validate.
+            upload: Whether the path is an **upload destination**; enables
+                the upload prefix policy (step 6a).  Downloads pass
+                ``False`` (the default) and are never prefix-restricted.
 
         Returns:
             The validated, normalized path string (post-``normpath``).
 
         Raises:
             PathValidationError: If the path fails any validation check.
+            UploadPrefixError: If *upload* is ``True`` and the path lies
+                outside the configured upload prefixes.
         """
         # --- 1. Non-empty ---
         if not remote_path:
@@ -173,6 +312,10 @@ class FileTransferService:
             raise PathValidationError(
                 f"Remote path must be absolute: {remote_path}"
             )
+
+        # --- 6a. Upload destination prefix policy (uploads only) ---
+        if upload and self._upload_policy_enabled():
+            self._enforce_upload_prefix_local(normalized)
 
         # --- 7. Resolve symlinks and enforce sandbox ---
         real_path = os.path.realpath(normalized)
@@ -386,10 +529,15 @@ class FileTransferService:
 
         Raises:
             FileTransferError: If path validation fails or content exceeds limit.
+            UploadPrefixError: If the destination lies outside the configured
+                ``upload_allowed_prefixes`` — locally (textual) or after
+                target-resolved symlink resolution (authoritative).
             paramiko.SSHException: On SFTP/connection errors.
         """
         logger.debug("upload_file entry: remote_path=%s, content_length=%d", remote_path, len(content))
-        remote_path = self._validate_path(remote_path)
+        # upload=True runs the local pass of the upload prefix policy
+        # (step 6a in _validate_path) before any SFTP connection is opened.
+        remote_path = self._validate_path(remote_path, upload=True)
 
         if len(content) > self.max_file_size_bytes:
             raise FileTransferError(
@@ -403,6 +551,12 @@ class FileTransferService:
             # target; the transfer then uses the resolved path so it never
             # re-walks a symlink swapped in after validation.
             transfer_path = self._validate_remote_path(sftp, remote_path)
+            # Authoritative pass of the upload prefix policy: resolve the
+            # destination and the configured prefixes on the target and
+            # transfer to the resolved path when the policy is active.
+            transfer_path = self._enforce_upload_prefix_remote(
+                sftp, remote_path, transfer_path
+            )
             with sftp.file(transfer_path, "wb") as f:
                 f.write(content)
         finally:

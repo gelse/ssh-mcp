@@ -458,6 +458,17 @@
               "type": "integer",
               "default": 4096,
               "minimum": 0
+            },
+            "upload_allowed_prefixes": {
+              "description": "Absolute path prefixes that uploads must stay under (component-boundary match). Uploads only; downloads are unrestricted. Empty list disables the policy; ['/'] allows everything. Restart required.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [
+                "/tmp",
+                "/home"
+              ]
             }
           },
           "additionalProperties": false

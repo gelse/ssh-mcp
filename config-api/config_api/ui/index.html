@@ -3474,6 +3474,9 @@ async function renderSettings() {
       const grid = document.createElement('div');
       grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
 
+      // Dot-notation keys (e.g. sftp.sandbox_root) resolve into nested settings.
+      const sv = (key) => key.split('.').reduce((o, k) => (o != null ? o[k] : undefined), settings);
+
       fields.forEach((f) => {
         const fieldDiv = document.createElement('div');
         const label = document.createElement('label');
@@ -3486,7 +3489,7 @@ async function renderSettings() {
           input = document.createElement('input');
           input.type = 'checkbox';
           input.id = f.id;
-          input.checked = !!settings[f.key];
+          input.checked = !!sv(f.key);
           input.className = 'h-4 w-4 text-blue-600 rounded';
         } else if (f.type === 'select') {
           input = document.createElement('select');
@@ -3496,14 +3499,14 @@ async function renderSettings() {
             const option = document.createElement('option');
             option.value = opt;
             option.textContent = opt;
-            if (settings[f.key] === opt) option.selected = true;
+            if (sv(f.key) === opt) option.selected = true;
             input.appendChild(option);
           });
         } else {
           input = document.createElement('input');
           input.type = f.type || 'text';
           input.id = f.id;
-          input.value = settings[f.key] != null ? settings[f.key] : (f.default || '');
+          input.value = sv(f.key) != null ? sv(f.key) : (f.default || '');
           input.className = 'w-full px-3 py-2 border rounded text-sm';
           if (f.placeholder) input.placeholder = f.placeholder;
         }
@@ -3549,6 +3552,7 @@ async function renderSettings() {
     addGroup('SFTP', [
       { id: 's-sftp-root', key: 'sftp.sandbox_root', label: 'Sandbox Root', type: 'text', placeholder: 'e.g. /home', default: '' },
       { id: 's-sftp-path', key: 'sftp.max_path_length', label: 'Max Path Length', type: 'number', default: '' },
+      { id: 's-sftp-prefixes', key: 'sftp.upload_allowed_prefixes', label: 'Upload Allowed Prefixes (comma-separated, empty = default)', type: 'text', placeholder: 'e.g. /tmp, /home', default: '' },
     ]);
 
     addGroup('Other', [
@@ -3613,9 +3617,13 @@ async function renderSettings() {
         // SFTP nested
         const sftpRoot = document.getElementById('s-sftp-root');
         const sftpPath = document.getElementById('s-sftp-path');
+        const sftpPrefixes = document.getElementById('s-sftp-prefixes');
         const sftp = {};
         if (sftpRoot && sftpRoot.value.trim()) sftp.sandbox_root = sftpRoot.value.trim();
         if (sftpPath && sftpPath.value) sftp.max_path_length = parseInt(sftpPath.value, 10);
+        if (sftpPrefixes && sftpPrefixes.value.trim()) {
+          sftp.upload_allowed_prefixes = sftpPrefixes.value.split(',').map(s => s.trim()).filter(Boolean);
+        }
         if (Object.keys(sftp).length > 0) payload.sftp = sftp;
 
         const r = await api('PUT', '/config/settings', payload);

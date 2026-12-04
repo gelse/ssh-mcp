@@ -151,7 +151,7 @@ ssh-mcp is configured via JSON files with hot-reload
 | Connection pool | Max connections, idle timeout, concurrency |
 | Rate limiting | Per-IP sliding window (default 60 req/min) |
 | Logging | JSONL with rotation, gzip, multiple targets |
-| SFTP | Sandbox root, path length limits |
+| SFTP | Sandbox root, upload destination prefixes, path length limits |
 
 Full reference: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 

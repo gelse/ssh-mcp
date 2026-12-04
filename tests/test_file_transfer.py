@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import pytest
 import paramiko
 
-from lib.exceptions import MCPSSHError, PathValidationError
+from lib.exceptions import MCPSSHError, PathValidationError, UploadPrefixError
 from lib.file_transfer import FileTransferService, FileTransferError
 
 
@@ -198,6 +198,7 @@ class TestUploadFile:
         mock_file = MagicMock()
         sftp.file.return_value = mock_file
         self.ssh_client.open_sftp.return_value = sftp
+        sftp.normalize.side_effect = lambda p: p
 
         self.service.upload_file(self.ssh_client, "/tmp/upload.txt", b"hello")
 
@@ -224,6 +225,7 @@ class TestUploadFile:
         sftp = MagicMock()
         sftp.file.side_effect = IOError("simulated write error")
         self.ssh_client.open_sftp.return_value = sftp
+        sftp.normalize.side_effect = lambda p: p
 
         with pytest.raises(IOError, match="simulated write error"):
             self.service.upload_file(self.ssh_client, "/tmp/test.bin", b"data")
@@ -236,6 +238,7 @@ class TestUploadFile:
         mock_file = MagicMock()
         sftp.file.return_value = mock_file
         self.ssh_client.open_sftp.return_value = sftp
+        sftp.normalize.side_effect = lambda p: p
 
         self.service.upload_file(self.ssh_client, "/tmp/ok.txt", b"data")
         sftp.close.assert_called_once()
@@ -249,6 +252,7 @@ class TestUploadFile:
         mock_file = MagicMock()
         sftp.file.return_value = mock_file
         self.ssh_client.open_sftp.return_value = sftp
+        sftp.normalize.side_effect = lambda p: p
 
         service.upload_file(self.ssh_client, "/tmp/small.txt", b"x" * 400)
         # Should have been called
@@ -577,7 +581,12 @@ class TestRemoteSandboxValidation:
     SANDBOX = "/allowed"
 
     def setup_method(self):
-        self.service = FileTransferService(sandbox_root=self.SANDBOX)
+        # upload_allowed_prefixes is pinned to the sandbox so the upload
+        # prefix policy (SEC-004) stays consistent with these scenarios
+        # instead of masking them with the default "/tmp", "/home" policy.
+        self.service = FileTransferService(
+            sandbox_root=self.SANDBOX, upload_allowed_prefixes=(self.SANDBOX,)
+        )
         self.ssh_client = MagicMock(spec=paramiko.SSHClient)
         self.sftp = MagicMock()
         self.ssh_client.open_sftp.return_value = self.sftp
@@ -744,8 +753,14 @@ class TestRemoteSandboxValidation:
     # ------------------------------------------------------------------
 
     def test_default_sandbox_root_skips_remote_resolution(self):
-        """sandbox_root '/' grants full access, so no realpath round trips."""
-        service = FileTransferService()
+        """sandbox_root '/' grants full access, so no realpath round trips.
+
+        The upload prefix policy is explicitly disabled here: with the
+        default ("/tmp", "/home") prefixes the target-resolved prefix
+        check (SEC-004) legitimately performs realpath round trips, which
+        would defeat this test's "no normalize at all" premise.
+        """
+        service = FileTransferService(upload_allowed_prefixes=())
 
         service.upload_file(self.ssh_client, "/tmp/x.txt", b"data")
 
@@ -772,3 +787,176 @@ class TestRemoteSandboxValidation:
         assert filename == "link.txt"
         assert content == b"hello"
         self.sftp.file.assert_called_once_with("/allowed/data/real.txt", "rb")
+
+
+class TestUploadPrefixPolicy:
+    """SEC-004: settings.sftp.upload_allowed_prefixes enforcement.
+
+    Two layers are covered here: the local textual pass inside
+    ``_validate_path(upload=True)`` and the authoritative pass that
+    resolves the destination and every configured prefix on the SSH
+    target (``_enforce_upload_prefix_remote``).
+    """
+
+    def setup_method(self):
+        # Default policy: ("/tmp", "/home"), sandbox "/" (full access).
+        self.service = FileTransferService()
+        self.ssh_client = MagicMock(spec=paramiko.SSHClient)
+        self.sftp = MagicMock()
+        self.sftp.normalize.side_effect = lambda p: p
+        self.ssh_client.open_sftp.return_value = self.sftp
+
+    # ------------------------------------------------------------------
+    # Local textual pass
+    # ------------------------------------------------------------------
+
+    def test_default_policy_rejects_outside_prefix(self):
+        """Default policy rejects /opt before any SFTP connection opens."""
+        with pytest.raises(
+            UploadPrefixError, match="outside the allowed upload prefixes"
+        ):
+            self.service.upload_file(self.ssh_client, "/opt/file.txt", b"x")
+
+        self.ssh_client.open_sftp.assert_not_called()
+
+    def test_default_policy_accepts_tmp_and_home(self):
+        """Paths under /tmp and /home pass the default policy."""
+        for path in ("/tmp/file.txt", "/home/user/file.txt", "/tmp", "/home"):
+            self.service.upload_file(self.ssh_client, path, b"x")
+
+        assert self.sftp.file.call_count == 4
+
+    def test_component_boundary_near_miss_rejected(self):
+        """/tmpfoo must not satisfy the /tmp prefix (and vice versa)."""
+        with pytest.raises(UploadPrefixError):
+            self.service.upload_file(self.ssh_client, "/tmpfoo/file.txt", b"x")
+        with pytest.raises(UploadPrefixError):
+            self.service.upload_file(self.ssh_client, "/homestead/f", b"x")
+
+        # The component-boundary rule holds on both sides.
+        svc = FileTransferService(upload_allowed_prefixes=("/tmpfoo",))
+        assert svc._validate_path("/tmpfoo/x", upload=True) == "/tmpfoo/x"
+        with pytest.raises(UploadPrefixError):
+            svc._validate_path("/tmp/x", upload=True)
+
+    def test_download_not_prefix_restricted(self):
+        """Downloads ignore the policy entirely (upload-only control)."""
+        assert self.service._validate_path("/opt/dump.txt") == "/opt/dump.txt"
+
+    def test_empty_prefixes_disable_policy(self):
+        """An empty prefix list disables enforcement (documented switch)."""
+        service = FileTransferService(upload_allowed_prefixes=())
+        assert not service._upload_policy_enabled()
+        assert service._validate_path("/opt/x", upload=True) == "/opt/x"
+
+        service.upload_file(self.ssh_client, "/opt/x", b"x")
+        self.sftp.file.assert_called_once_with("/opt/x", "wb")
+
+    def test_root_prefix_allows_everything(self):
+        """/" as a prefix is equivalent to a disabled policy."""
+        service = FileTransferService(upload_allowed_prefixes=("/",))
+        assert service._validate_path("/opt/x", upload=True) == "/opt/x"
+
+    def test_custom_prefix(self):
+        """A custom prefix list replaces the default one."""
+        service = FileTransferService(upload_allowed_prefixes=("/data",))
+        assert service._validate_path("/data/x", upload=True) == "/data/x"
+        with pytest.raises(UploadPrefixError):
+            service._validate_path("/tmp/x", upload=True)
+
+    def test_trailing_slash_prefix_normalized(self):
+        """A trailing slash in a configured prefix does not break matching."""
+        service = FileTransferService(upload_allowed_prefixes=("/data/",))
+        assert service._validate_path("/data/x", upload=True) == "/data/x"
+
+    # ------------------------------------------------------------------
+    # Authoritative target-resolved pass
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ssh_client_with(sftp):
+        ssh_client = MagicMock(spec=paramiko.SSHClient)
+        ssh_client.open_sftp.return_value = sftp
+        return ssh_client
+
+    def test_symlink_escape_rejected_after_target_resolution(self):
+        """A /tmp symlink resolving outside every prefix is rejected."""
+        service = FileTransferService(
+            sandbox_root="/", upload_allowed_prefixes=("/tmp", "/home")
+        )
+        sftp = MagicMock()
+        sftp.normalize.side_effect = lambda p: {
+            "/tmp/link/file.txt": "/etc/cron.d/evil",
+            "/tmp": "/tmp",
+            "/home": "/home",
+        }[p]
+        ssh_client = self._ssh_client_with(sftp)
+
+        with pytest.raises(UploadPrefixError, match="resolves to"):
+            service.upload_file(ssh_client, "/tmp/link/file.txt", b"x")
+
+        sftp.file.assert_not_called()
+
+    def test_transfer_uses_target_resolved_path(self):
+        """The write lands on the resolved path, not the symlink path."""
+        service = FileTransferService(
+            sandbox_root="/", upload_allowed_prefixes=("/tmp",)
+        )
+        sftp = MagicMock()
+        sftp.normalize.side_effect = lambda p: {
+            "/tmp/sub/link.txt": "/tmp/real/x.txt",
+            "/tmp": "/tmp",
+        }[p]
+        ssh_client = self._ssh_client_with(sftp)
+
+        service.upload_file(ssh_client, "/tmp/sub/link.txt", b"data")
+
+        sftp.file.assert_called_once_with("/tmp/real/x.txt", "wb")
+
+    def test_symlinked_prefix_resolved_on_target(self):
+        """A prefix symlinked on the target causes no false rejection.
+
+        The destination is textually under ``/tmp`` (so the local pass
+        accepts it), but on the target both ``/tmp`` and the resolved
+        destination live under ``/mnt/storage/tmp`` — matching only works
+        because layer B resolves the prefix on the target too.
+        """
+        service = FileTransferService(
+            sandbox_root="/", upload_allowed_prefixes=("/tmp",)
+        )
+        sftp = MagicMock()
+        sftp.normalize.side_effect = lambda p: {
+            "/tmp/y.txt": "/mnt/storage/tmp/y.txt",
+            "/tmp": "/mnt/storage/tmp",
+        }[p]
+        ssh_client = self._ssh_client_with(sftp)
+
+        service.upload_file(ssh_client, "/tmp/y.txt", b"data")
+
+        sftp.file.assert_called_once_with("/mnt/storage/tmp/y.txt", "wb")
+
+    def test_relative_resolution_result_fails_closed(self):
+        """A non-absolute realpath result is rejected, not trusted."""
+        service = FileTransferService(upload_allowed_prefixes=("/tmp",))
+        sftp = MagicMock()
+        sftp.normalize.side_effect = lambda p: {
+            "/tmp/x.txt": "tmp/x.txt",  # server answered with a relative path
+            "/tmp": "/tmp",
+        }[p]
+        ssh_client = self._ssh_client_with(sftp)
+
+        with pytest.raises(UploadPrefixError, match="did not resolve to an absolute"):
+            service.upload_file(ssh_client, "/tmp/x.txt", b"x")
+
+        sftp.file.assert_not_called()
+
+    def test_disabled_policy_skips_target_resolution(self):
+        """With the policy off, no prefix-related normalize round trip runs."""
+        service = FileTransferService(upload_allowed_prefixes=())
+        sftp = MagicMock()
+        ssh_client = self._ssh_client_with(sftp)
+
+        service.upload_file(ssh_client, "/opt/x.txt", b"x")
+
+        sftp.normalize.assert_not_called()
+        sftp.file.assert_called_once_with("/opt/x.txt", "wb")
