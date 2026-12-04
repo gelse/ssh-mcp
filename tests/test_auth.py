@@ -27,6 +27,7 @@ from lib.auth import (
 from lib.command_security import tokenize_command
 from lib.config import ConfigManager
 from lib.crypto import hash_api_key, verify_api_key
+from lib.exceptions import RegexTimeoutError
 
 
 # ---------------------------------------------------------------------------
@@ -316,27 +317,40 @@ class TestBlockPatternReDoSProtection:
     """Verify the ReDoS protection layers applied to block patterns."""
 
     def test_block_patterns_compiled_with_safety_flag(self, tmp_path):
-        """Block patterns are compiled with ``re.LIMITED_TIME`` when available."""
+        """Block patterns carry ``re.LIMITED_TIME`` when a runtime exposes it.
+
+        CPython exposes no such flag (checked on 3.13/3.14), so this is a
+        compatibility guard that only asserts when a runtime provides it.
+        """
         am = _make_auth_manager(tmp_path)
         _raw, compiled = am._rules.block_patterns[0]
         limited_time = getattr(re, "LIMITED_TIME", None)
         if limited_time is not None:
             assert compiled.flags & int(limited_time)
 
-    def test_block_pattern_timeout_returns_no_match(self, tmp_path, monkeypatch):
-        """A timeout during matching yields no block -- the safe default."""
+    def test_block_pattern_timeout_denies(self, tmp_path, monkeypatch):
+        """An indeterminate block-pattern check fails closed (denies)."""
         import lib.auth as auth_mod
 
         cfg = _minimal_auth_config(block_patterns=[r"\bblockme\b"])
         cfg["allowed_commands"]["default"] = [
             {"targets": ["*"], "commands": ["blockme", "hostname"]}
         ]
-        monkeypatch.setattr(auth_mod, "safe_regex_search", lambda *a, **k: None)
+
+        def _raise(*args, **kwargs):
+            raise RegexTimeoutError("pattern match timed out")
+
+        monkeypatch.setattr(auth_mod, "safe_regex_search", _raise)
         am = _make_auth_manager(tmp_path, cfg)
         result = am.check_command("blockme", "knubbel")
-        # Pattern match timed out (returned None) so block_patterns did not
-        # block; the command passes through to the default allow rule.
-        assert result.allowed is True
+        # The default allow rule would permit this command, but the timed
+        # out block-pattern check is indeterminate and denies it instead
+        # of being skipped (fail-closed).
+        assert result.allowed is False
+        assert "timed out" in result.reason
+        assert "fail-closed" in result.reason
+        assert result.matched_via.startswith("blocked:")
+        assert "(timeout)" in result.matched_via
 
 
 # ---------------------------------------------------------------------------

@@ -137,6 +137,18 @@ class AuthorizationError(MCPSSHError):
     DEFAULT_USER_MESSAGE: str = "Command not authorized"
 
 
+class RegexTimeoutError(MCPSSHError):
+    """Raised when a regex match exceeds its wall-clock timeout.
+
+    Produced by :func:`lib.redos_protection.safe_regex_search` when a
+    block-pattern search does not complete in time (or waits behind a
+    saturated shared match pool).  Callers treat it as an *indeterminate*
+    check result and fail closed (deny) rather than as "no match".
+    """
+
+    DEFAULT_USER_MESSAGE: str = "Pattern match timed out"
+
+
 class FileTransferError(MCPSSHError):
     """Raised when an SFTP file transfer operation fails."""
 

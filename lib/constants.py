@@ -350,11 +350,13 @@ redirections are blocked independently of the operator-supplied
 DEFAULT_REDOGS_TIMEOUT_SECONDS: float = 0.5
 """Hard timeout (seconds) for regex matching in block pattern checks.
 
-If a compiled pattern does not complete and return within this window, the
-match is treated as a non-match (safe default: the command is **not** blocked
-by that pattern).  The operator should repair the offending pattern; the
-static analysis in :mod:`lib.redos_protection` catches most dangerous
-patterns at config load before they ever reach runtime.
+If a compiled pattern does not complete and return within this window the
+check is *indeterminate*: ``safe_regex_search`` raises ``RegexTimeoutError``
+and the authorization layer denies the command (fail closed -- a timeout
+must not silently disable the block-pattern deny layer).  The operator
+should repair the offending pattern; the static analysis in
+:mod:`lib.redos_protection` catches most dangerous patterns at config load
+before they ever reach runtime.
 """
 
 REDOGS_MATCH_EXECUTOR_MAX_WORKERS: int = 4

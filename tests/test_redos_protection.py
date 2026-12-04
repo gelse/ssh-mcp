@@ -14,6 +14,7 @@ import time
 import pytest
 
 from lib.constants import DEFAULT_REDOGS_TIMEOUT_SECONDS, REDOGS_DANGEROUS_PATTERNS
+from lib.exceptions import RegexTimeoutError
 from lib.redos_protection import check_redos_risk, compile_safe_pattern, safe_regex_search
 
 
@@ -94,12 +95,13 @@ class TestCompileSafePattern:
         assert compiled.search("unsudoed") is None
 
     def test_flags_include_limited_time_when_available(self) -> None:
-        # On Python 3.13+ the LIMITED_TIME flag should be OR-ed in.
+        # CPython exposes no re.LIMITED_TIME (checked on 3.13/3.14); if a
+        # runtime does provide it, compile_safe_pattern must OR it in.
         compiled = compile_safe_pattern(r"a+")
         if hasattr(re, "LIMITED_TIME"):
             assert compiled.flags & int(re.LIMITED_TIME)  # type: ignore[attr-defined]
         else:
-            # On older interpreters the pattern still compiles normally.
+            # Without the flag the pattern still compiles and matches.
             assert compiled.search("aaa") is not None
 
     def test_invalid_regex_raises(self) -> None:
@@ -130,30 +132,30 @@ class TestSafeRegexSearch:
         compiled = compile_safe_pattern(r"\buname\b")
         assert safe_regex_search(compiled, "hostname") is None
 
-    def test_slow_match_times_out_to_none(self) -> None:
-        """A search that overruns the timeout returns None (no hang), and a
+    def test_slow_match_times_out_by_raising(self) -> None:
+        """A search that overruns the timeout raises promptly (no hang), and a
         hung worker thread never blocks the caller."""
 
         start = time.monotonic()
         # type: ignore[arg-type] -- intentionally passing a fake pattern-like.
-        result = safe_regex_search(
-            _SleepingMatch(), "input", timeout=0.05  # type: ignore[arg-type]
-        )
-        elapsed = time.monotonic() - start
-
-        assert result is None
-        assert elapsed < 5.0  # returned promptly rather than blocking
-
-    def test_timeout_logs_warning(self, caplog) -> None:
-        """A timed-out match is logged at WARNING: fail-open must be visible."""
-
-        with caplog.at_level("WARNING", logger="lib.redos_protection"):
-            # type: ignore[arg-type] -- intentionally passing a fake pattern-like.
-            result = safe_regex_search(
+        with pytest.raises(RegexTimeoutError, match="exceeded the 0.05s"):
+            safe_regex_search(
                 _SleepingMatch(), "input", timeout=0.05  # type: ignore[arg-type]
             )
+        elapsed = time.monotonic() - start
 
-        assert result is None
+        assert elapsed < 5.0  # raised promptly rather than blocking
+
+    def test_timeout_logs_warning(self, caplog) -> None:
+        """A timed-out match is logged at WARNING: fail-closed must be visible."""
+
+        with caplog.at_level("WARNING", logger="lib.redos_protection"):
+            with pytest.raises(RegexTimeoutError):
+                # type: ignore[arg-type] -- fake pattern-like.
+                safe_regex_search(
+                    _SleepingMatch(), "input", timeout=0.05  # type: ignore[arg-type]
+                )
+
         assert "exceeded the 0.05s match timeout" in caplog.text
         assert "(always-timeout)" in caplog.text
 

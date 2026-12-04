@@ -40,12 +40,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   keeps the stored credential, explicit `null` deletes it, any value
   replaces it.
 - Block-pattern matching reuses one shared bounded worker pool instead of
-  constructing (and abandoning) a thread pool per match, and a match that
-  exceeds its wall-clock timeout is now logged at WARNING with the offending
-  pattern — the fail-open behaviour is unchanged but no longer silent.
+  constructing (and abandoning) a thread pool per match (CODE-005). A match
+  that exceeds its wall-clock timeout — or waits behind a saturated pool —
+  is now an indeterminate check that **denies the command** (fail-closed)
+  with a WARNING naming the pattern, instead of silently skipping it.
 
 ### Security
 
+- Block-pattern match timeouts now fail **closed** (CODE-005 follow-up):
+  `safe_regex_search()` raises `RegexTimeoutError` instead of returning
+  "no match", and the auth chain denies the command, so a shared match pool
+  kept busy by a pathologically backtracking pattern can no longer skip the
+  deny layer for every client. Also corrects the ReDoS documentation: no
+  CPython release provides `re.LIMITED_TIME`, so the compile-time flag is a
+  compatibility guard rather than a defense layer.
 - Upload destinations are restricted to allowed path prefixes again
   (SEC-004): the control removed earlier as "weak" (a raw
   `startswith("/tmp/")` string test that also matched `/tmpfoo`) is
