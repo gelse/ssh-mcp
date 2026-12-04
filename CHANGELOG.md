@@ -22,12 +22,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Allow-list entries now match as a **token prefix** of the full command:
+  `btrfs filesystem show` allows `btrfs filesystem show /mnt/sdc1` but
+  denies `btrfs filesystem usage`, and `sudo_allowed` is checked against
+  the matched token sequence instead of the base name alone. Rules are
+  pre-tokenized once per snapshot, all layers share one module-level
+  matcher, and unparseable commands or entries fail closed instead of
+  falling back to whitespace splitting.
 - Config API writes are now read-modify-write for secrets: missing or `""`
   keeps the stored credential, explicit `null` deletes it, any value
   replaces it.
 
 ### Security
 
+- Generated sudoers drop-ins no longer widen multi-token grants silently:
+  an entry like `btrfs filesystem show` is still reduced to its base
+  binary (sudoers cannot restrict arguments), but each reduction is now
+  reported in the response `notes` and as a `# note:` comment in the file,
+  keeping the installed grant's extra breadth visible (SEC-005). The
+  collector tokenizes entries with the shared tokenizer and no longer
+  crashes on an empty command entry.
 - Bash/zsh process substitution (`<(…)` / `>(…)`) is now an
   unconditionally dangerous pattern: `cat <(whoami)` and `ls >(cat)`
   executed arbitrary commands under an allow-listed base command, bypassing

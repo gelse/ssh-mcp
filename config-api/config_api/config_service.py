@@ -354,7 +354,10 @@ class ConfigService:
             A :class:`lib.types.SudoersDocument` dict: ``target``,
             ``username``, ``host``, ``filename``, ``content`` (empty when
             nothing resolved), ``resolved``, ``unresolved``, ``skipped``,
-            ``invalid`` and ``notes``.
+            ``invalid`` and ``notes``.  Multi-token grants reduced to a
+            base binary are each reported as a note, because the emitted
+            spec allows more than the runtime check (sudoers cannot
+            restrict arguments).
 
         Raises:
             KeyError: If the target does not exist.
@@ -390,6 +393,13 @@ class ConfigService:
             notes.append(
                 "Ignored values that are not command names: "
                 + ", ".join(grants["invalid"])
+            )
+
+        for entry, base in grants["broadened"]:
+            notes.append(
+                f"Sudo grant '{entry}' is reduced to '{base}': sudoers "
+                "cannot restrict arguments, so the file is broader than "
+                "the runtime check for this entry."
             )
 
         if not commands:
@@ -440,6 +450,7 @@ class ConfigService:
                 resolved=[(entry["command"], entry["path"]) for entry in resolved],
                 unresolved=unresolved,
                 skipped=document["skipped"],
+                broadened=grants["broadened"],
             )
         else:
             notes.append(

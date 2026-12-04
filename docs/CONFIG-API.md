@@ -142,11 +142,14 @@ without editing sudoers by hand.
   so the line stays one line however many commands it holds.
 - **Arguments** — each entry is a bare absolute path, with no argument
   pattern. A command specification without a pattern permits any
-  arguments, which matches what the rule means (it names the base command
-  only) — so a grant for `docker` is root-equivalent for that binary,
-  which the rule already allows. A trailing `*` would mean the same to
-  classic sudo but is not implemented by sudo-rs before 0.2.9 (Ubuntu
-  25.10), where it makes the entry match nothing at all.
+  arguments; for a single-token grant that is exactly what the rule means.
+  A *multi-token* grant (`btrfs filesystem show`), however, is broader in
+  the file than at runtime — sudoers cannot express the token prefix — so
+  the entry is reduced to its base binary and reported: `notes` carry one
+  line per reduction and the file a matching `# note:` comment (SEC-005).
+  A trailing `*` would read the same to classic sudo but is not
+  implemented by sudo-rs before 0.2.9 (Ubuntu 25.10), where it makes the
+  entry match nothing at all.
 - **Paths** — resolved live on the target over SSH (`command -v`, with a
   `PATH` scan fallback for shell builtins), so they match what the server
   executes. The target must be reachable.

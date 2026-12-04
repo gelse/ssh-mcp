@@ -177,19 +177,19 @@ flowchart TD
     SegRecurse -->|"any segment denied"| SegDeny["DENY<br/>matched_via from segment"]
     SegRecurse -->|"all segments pass"| DefaultCheck{"6. Default rules<br/>match?"}
 
-    DefaultCheck -->|"match"| SudoDefault{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    DefaultCheck -->|"match"| SudoDefault{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoDefault -->|"YES"| DenySudoDefault["DENY<br/>matched_via = 'default (sudo)'"]
     SudoDefault -->|"NO"| AllowDefault["ALLOW<br/>matched_via = 'default'"]
 
     DefaultCheck -->|"no match"| APIKeyCheck{"7. API key rules<br/>verify_api_key match?"}
 
     APIKeyCheck -->|"no match"| NetworkCheck
-    APIKeyCheck -->|"match: api_key name"| SudoAPI{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    APIKeyCheck -->|"match: api_key name"| SudoAPI{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoAPI -->|"YES"| DenySudoAPI["DENY<br/>matched_via = 'api_key:name (sudo)'"]
     SudoAPI -->|"NO"| AllowAPI["ALLOW<br/>matched_via = 'api_key:name'"]
 
     NetworkCheck{"8. Network rules<br/>CIDR match?"} -->|"no match"| ImplicitDeny
-    NetworkCheck -->|"match: net name (range)"| SudoNet{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    NetworkCheck -->|"match: net name (range)"| SudoNet{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoNet -->|"YES"| DenySudoNet["DENY<br/>matched_via = 'network:name (range) (sudo)'"]
     SudoNet -->|"NO"| AllowNet["ALLOW<br/>matched_via = 'network:name (range)'"]
 

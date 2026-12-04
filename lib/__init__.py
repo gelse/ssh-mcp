@@ -1,6 +1,12 @@
 """Public re-exports for the SSH MCP server library."""
 
-from lib.auth import AuthResult, AuthorizationManager, RulesSnapshot
+from lib.auth import (
+    AuthResult,
+    AuthorizationManager,
+    RulesSnapshot,
+    match_rule_tokens,
+    normalize_rules,
+)
 from lib.config import build_default_config, ConfigManager
 from lib.config_migration import migrate_config
 from lib.command_security import (
@@ -8,6 +14,7 @@ from lib.command_security import (
     segment_command,
     split_command_segments as segment_command_chunks,
     strip_redirects,
+    tokenize_command,
 )
 from lib.log_composite import CompositeLogger
 from lib.log_target_stdout import StdoutLogger
@@ -178,6 +185,7 @@ __all__ = [
     "segment_command",
     "segment_command_chunks",
     "strip_redirects",
+    "tokenize_command",
     # Rate limiting
     "RateLimiter",
     "RateLimitMiddleware",
@@ -209,6 +217,8 @@ __all__ = [
     "AuthResult",
     "AuthorizationManager",
     "RulesSnapshot",
+    "match_rule_tokens",
+    "normalize_rules",
     "SecretsManager",
     "parse_size_bytes",
     # Request context

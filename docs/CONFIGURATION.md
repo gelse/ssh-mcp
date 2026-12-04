@@ -134,16 +134,21 @@ rules in a `rules` list.
 | Field | Description |
 |-------|-------------|
 | `targets` | Target ids, or `*` for every target. Each id must exist in `ssh_targets`; prefixes such as `web-*` are not patterns and are rejected |
-| `commands` | Command names, or `*` for every command. Matched against the base name — the first token of the command with any path stripped — so `systemctl` allows `systemctl status ssh` |
+| `commands` | Command names, or `*` for every command. A single token (e.g. `systemctl`) matches any command whose base name is that token; multiple tokens (e.g. `btrfs filesystem show`) match only commands beginning with that exact token sequence, so `btrfs filesystem show` allows `btrfs filesystem show /mnt/sdc1` but not `btrfs filesystem usage` |
 | `sudo_allowed` | Names from this rule's `commands` that may run with `sudo`, or `*` for all of them. A name absent from `commands` is rejected |
 
-When `sudo=True` is passed to `ssh_execute_command`, the command's
-base name must appear in `sudo_allowed` (or be `"*"`).
+When `sudo=True` is passed to `ssh_execute_command`, the matched command
+entry — the configured token sequence that allowed the command — must
+appear in `sudo_allowed` (or be `"*"`).
 
 The host still needs matching `/etc/sudoers` entries for those commands.
 The dashboard's **Sudoers** button on each SSH target generates a drop-in
 from exactly these grants — the union of the default, API-key and network
-rules for that target — with paths resolved on the host itself. See
+rules for that target — with paths resolved on the host itself. Because
+sudoers cannot restrict arguments, a multi-token grant such as
+`btrfs filesystem show` is reduced to its base binary in the drop-in —
+broader than the runtime check — and each such reduction is reported in
+the response `notes` and as a `# note:` comment in the file. See
 [Config API & Dashboard](CONFIG-API.md#sudoers-generation).
 
 ### API key and network entry fields
