@@ -449,12 +449,39 @@ SFTP file transfer paths are validated through **eight layers of defense**:
 | 4 | URL-decoded form has no `..` | Double-encoding (`%2e%2e%2f`) |
 | 5 | Path components not `.`, `..`, or `~` | Direct traversal |
 | 6 | `normpath` result is absolute | Relative-path escape |
-| 7 | `realpath` result starts with sandbox root | Symlink escape |
+| 7 | SFTP `realpath` **on the SSH target** starts with the sandbox root (plus a local textual first pass) | Symlink escape on the target |
 | 8 | Path length within configured limit | Protocol-level buffer overflows |
 
+Layers 1–6 and 8 are pure string checks and run before any connection is
+opened.  Layer 7 runs twice: as a cheap local first pass inside
+`_validate_path()` (symlinks resolved in the mcp-ssh process, which shares
+no filesystem with the target) and, authoritatively, in
+`_validate_remote_path()` once the SFTP session is open.  There, both the
+path **and** the sandbox root are resolved with the SFTP `realpath`
+extension (paramiko's `SFTPClient.normalize()`) so symlinks are evaluated
+on the SSH target, where the transfer actually happens; the transfer then
+operates on the resolved path, never re-walking the original symlink.  A
+destination that does not exist yet makes resolution fall back to the
+nearest existing ancestor, and the unresolved suffix is re-appended
+verbatim — it can contain no `..`, `.` or `~` (layer 5 already rejected
+those).  A target whose SFTP server does not implement `realpath` fails
+closed: no transfer is performed.
+
 The sandbox root is configured via `settings.sftp.sandbox_root` and defaults
-to `"/"` (full access). To restrict file transfers, set it to a subdirectory
-such as `"/home/app/sftp"`.
+to `"/"`.  **The default grants access to the entire target filesystem and
+provides no containment** — layer 7 is skipped entirely in that case.  To
+restrict file transfers, set it to a subdirectory such as
+`"/home/app/sftp"`.
+
+`sandbox_root` is a *policy* control: it stops accidental or misdirected
+paths and symlinks from reaching outside the configured area.  It is **not**
+a defense against a hostile target root or login user — they control the
+filesystem the check runs against — and it cannot close the
+check-to-transfer window: a symlink or directory swapped *after*
+validation (TOCTOU) can still redirect the transfer, because validation,
+the transfer itself, and the upload handler's follow-up `chmod` are
+separate operations on the target.  This residual TOCTOU exists no matter
+where the check runs.
 
 The maximum path length is configured via `settings.sftp.max_path_length` and
 defaults to `4096` bytes. Set to `0` to disable the length check.
@@ -926,7 +953,8 @@ open a public issue. Instead, report it privately:
 - [Circuit Breaker](../lib/circuit_breaker.py) — Per-target failure tracking and fail-fast recovery
 - [Command Security](../lib/command_security.py) — Dangerous-pattern and segmentation checks
 - [Connection Pool](../lib/connection_pool.py) — Per-target SSH connection pooling
-- [File Transfer Security](../lib/file_transfer.py) — `_validate_path()` with 8-layer checks
+- [File Transfer Security](../lib/file_transfer.py) — `_validate_path()` (local
+  layers 1–8) plus `_validate_remote_path()` (target-side sandbox resolution)
 - [Input Sanitization](../lib/sanitize.py) — Command, target-name, and log-string sanitization
 - [Rate Limiter](../lib/rate_limiter.py) — Sliding-window implementation
 - [Request Context](../lib/request_context.py) — Client IP extraction and API key format validation

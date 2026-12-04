@@ -1,5 +1,6 @@
 """SFTP file transfer service for upload and download operations."""
 
+import errno
 import logging
 import os
 import re
@@ -55,8 +56,10 @@ class FileTransferService:
         Args:
             max_file_size_bytes: Maximum file size for transfers (default 10 MiB).
             sandbox_root: Allowed root directory for SFTP paths.  Resolved
-                with :func:`os.path.realpath` before enforcement.  Defaults
-                to ``"/"`` (full access).
+                with :func:`os.path.realpath` for the local first-pass
+                check; the authoritative enforcement resolves symlinks on
+                the SSH target (see :meth:`_validate_remote_path`).
+                Defaults to ``"/"`` (full access, no containment).
             max_path_length: Maximum allowed length for SFTP remote paths
                 in bytes.  Set to 0 to disable the length check.  Defaults
                 to 4096.
@@ -116,7 +119,11 @@ class FileTransferService:
         6. After :func:`os.path.normpath`, the result must be absolute
            (start with ``/``).
         7. The :func:`os.path.realpath`-resolved path must start with the
-           configured sandbox root.
+           configured sandbox root.  This is only a cheap **local** first
+           pass: symlinks are resolved in the mcp-ssh process, which has no
+           relationship to the target filesystem.  The authoritative
+           sandbox check resolves symlinks on the SSH target via SFTP
+           ``realpath`` in :meth:`_validate_remote_path`.
         8. Path length is within the configured maximum.
 
         Args:
@@ -188,6 +195,131 @@ class FileTransferService:
 
         return normalized
 
+    def _normalize_remote_path(
+        self, sftp: paramiko.SFTPClient, path: str
+    ) -> str:
+        """Resolve *path* on the SSH target host via SFTP ``realpath``.
+
+        Symlinks must be resolved where the SFTP operations actually
+        happen — on the target — because the MCP server's own filesystem
+        has no relationship to the target's.
+        ``paramiko.SFTPClient.normalize()`` issues an ``FXP_REALPATH``
+        request that the target's SFTP server evaluates against its own
+        filesystem.
+
+        A path whose final components do not exist yet makes the server
+        report ``ENOENT``; resolution then falls back to the nearest
+        existing ancestor and re-appends the unresolved suffix verbatim.
+        Such a suffix cannot traverse (layers 1-5 already rejected ``.``,
+        ``..``, ``~``, null bytes and encoded traversal in every
+        component), so re-appending it cannot escape the resolved prefix.
+
+        Args:
+            sftp: An open SFTP session on the target host.
+            path: Absolute path, already validated by :meth:`_validate_path`.
+
+        Returns:
+            The target-resolved path (with any unresolved suffix
+            re-appended).
+
+        Raises:
+            PathValidationError: If the server fails to resolve the path
+                with an error other than ``ENOENT`` (e.g. permission
+                denied, a generic SFTP failure), or if ``ENOENT``
+                persists up to the filesystem root.  Resolution errors
+                are wrapped (with the cause chained) so a path problem is
+                reported as one — ``connect()`` would otherwise rewrite
+                a bare ``OSError`` escaping this method into a misleading
+                ``SSHConnectionError``.  Either way the transfer is
+                aborted (fail closed).
+            paramiko.SFTPError: On an unexpected SFTP protocol response.
+        """
+        suffix: list[str] = []
+        current = path
+        while True:
+            try:
+                resolved = sftp.normalize(current)
+            except OSError as exc:
+                # Only "path does not exist" may fall back to the parent
+                # component; anything else (permission denied, generic
+                # SFTP failure with errno=None, ...) aborts resolution.
+                if exc.errno != errno.ENOENT:
+                    raise PathValidationError(
+                        f"Could not resolve '{path}' on the target host: {exc}"
+                    ) from exc
+                parent = os.path.dirname(current)
+                if parent == current:
+                    raise PathValidationError(
+                        f"Could not resolve '{path}' on the target host: "
+                        f"no existing ancestor up to the filesystem root"
+                    ) from exc
+                suffix.insert(0, os.path.basename(current))
+                current = parent
+                continue
+            break
+        if suffix:
+            resolved = os.path.join(resolved, *suffix)
+        return resolved
+
+    def _validate_remote_path(
+        self, sftp: paramiko.SFTPClient, remote_path: str
+    ) -> str:
+        """Enforce the sandbox against target-resolved paths (layer 7).
+
+        :meth:`_validate_path` resolves symlinks only in the mcp-ssh
+        process, so it cannot see symlinks that exist on the SSH target.
+        This method performs the authoritative check: both *remote_path*
+        and the configured sandbox root are resolved **on the target**
+        with SFTP ``realpath`` before any bytes are transferred, and the
+        resulting prefix check rejects paths that escape the sandbox
+        through target-side symlinks.
+
+        The default sandbox root ``"/"`` grants access to the entire
+        target filesystem, so the check is a no-op there and the extra
+        SFTP round trips are skipped.
+
+        Args:
+            sftp: An open SFTP session on the target host.
+            remote_path: The locally validated, normalized path.
+
+        Returns:
+            The target-resolved path that the transfer should operate on.
+
+        Raises:
+            PathValidationError: If the target-resolved path lies outside
+                the target-resolved sandbox root, or if the server's
+                ``realpath`` response is not an absolute path.
+        """
+        if self._sandbox_root == os.sep:
+            # "/" contains everything: containment is a no-op, so keep the
+            # default configuration free of the extra SFTP round trips.
+            return remote_path
+
+        real_sandbox = self._normalize_remote_path(sftp, self._sandbox_root)
+        real_path = self._normalize_remote_path(sftp, remote_path)
+
+        if not os.path.isabs(real_sandbox) or not os.path.isabs(real_path):
+            raise PathValidationError(
+                f"Remote path '{remote_path}' did not resolve to an "
+                f"absolute path on the target host"
+            )
+
+        # Prefix check: the target-resolved path must start with the
+        # target-resolved sandbox root.  os.path.commonpath is a proper
+        # path-prefix check that won't pass e.g. "/etcX/passwd" when the
+        # sandbox is "/etc".
+        if os.path.commonpath([real_path, real_sandbox]) != real_sandbox:
+            raise PathValidationError(
+                f"Resolved path '{real_path}' is outside the allowed "
+                f"sandbox '{real_sandbox}'"
+            )
+
+        logger.debug(
+            "target-resolved path: %s -> %s (sandbox %s)",
+            remote_path, real_path, real_sandbox,
+        )
+        return real_path
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -214,18 +346,23 @@ class FileTransferService:
 
         sftp = ssh_client.open_sftp()
         try:
+            # Authoritative sandbox enforcement resolves symlinks on the
+            # target; the transfer then uses the resolved path so it never
+            # re-walks a symlink swapped in after validation.
+            transfer_path = self._validate_remote_path(sftp, remote_path)
+
             # Check file size before downloading
-            stat = sftp.stat(remote_path)
+            stat = sftp.stat(transfer_path)
             file_size = stat.st_size
             if file_size is None:
-                raise FileTransferError(f"Could not stat file: {remote_path}")
+                raise FileTransferError(f"Could not stat file: {transfer_path}")
             elif file_size > self.max_file_size_bytes:
                 raise FileTransferError(
                     f"File size ({file_size} bytes) exceeds limit "
                     f"({self.max_file_size_bytes} bytes)"
                 )
 
-            with sftp.file(remote_path, "rb") as f:
+            with sftp.file(transfer_path, "rb") as f:
                 content = f.read()
         finally:
             sftp.close()
@@ -262,7 +399,11 @@ class FileTransferService:
 
         sftp = ssh_client.open_sftp()
         try:
-            with sftp.file(remote_path, "wb") as f:
+            # Authoritative sandbox enforcement resolves symlinks on the
+            # target; the transfer then uses the resolved path so it never
+            # re-walks a symlink swapped in after validation.
+            transfer_path = self._validate_remote_path(sftp, remote_path)
+            with sftp.file(transfer_path, "wb") as f:
                 f.write(content)
         finally:
             sftp.close()

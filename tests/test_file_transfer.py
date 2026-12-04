@@ -1,12 +1,13 @@
 """Unit tests for the FileTransferService class."""
 
+import errno
 import os
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pytest
 import paramiko
 
-from lib.exceptions import MCPSSHError
+from lib.exceptions import MCPSSHError, PathValidationError
 from lib.file_transfer import FileTransferService, FileTransferError
 
 
@@ -556,3 +557,218 @@ class TestHardenValidatePath:
         """Custom sandbox_root must be resolved and stored."""
         service = FileTransferService(sandbox_root="/home/app/sftp")
         assert "/home/app/sftp" in service._sandbox_root
+
+
+# =============================================================================
+# Target-side (SFTP realpath) sandbox enforcement — SEC-003
+# =============================================================================
+
+
+class TestRemoteSandboxValidation:
+    """Authoritative layer-7 checks that resolve symlinks on the SSH target.
+
+    ``_validate_path`` resolves symlinks only in the mcp-ssh process; the
+    checks below exercise ``_validate_remote_path`` / 
+    ``_normalize_remote_path``, which resolve both the path and the
+    sandbox root on the target via ``sftp.normalize()`` (SFTP
+    ``FXP_REALPATH``).
+    """
+
+    SANDBOX = "/allowed"
+
+    def setup_method(self):
+        self.service = FileTransferService(sandbox_root=self.SANDBOX)
+        self.ssh_client = MagicMock(spec=paramiko.SSHClient)
+        self.sftp = MagicMock()
+        self.ssh_client.open_sftp.return_value = self.sftp
+
+    @staticmethod
+    def _normalizer(mapping: dict, missing: tuple = ()):
+        """Build an ``sftp.normalize`` side_effect from an exact mapping.
+
+        Paths in *missing* raise ``ENOENT`` like a real SFTP server
+        reporting a not-yet-existing file; anything else fails the test.
+        """
+
+        def normalize(path):
+            if path in mapping:
+                return mapping[path]
+            if path in missing:
+                raise IOError(errno.ENOENT, "No such file")
+            raise AssertionError(f"unexpected normalize({path!r})")
+
+        return normalize
+
+    # ------------------------------------------------------------------
+    # Symlink escape resolved on the target
+    # ------------------------------------------------------------------
+
+    def test_upload_symlink_escape_on_target_rejected(self):
+        """An upload resolving outside the sandbox on the target must fail.
+
+        This is the SEC-003 repro: the local filesystem has no such
+        symlink, so only the target-side realpath can catch the escape.
+        """
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: self.SANDBOX,
+            "/allowed/evil.txt": "/etc/evil.txt",
+        })
+
+        with pytest.raises(PathValidationError, match="outside the allowed sandbox"):
+            self.service.upload_file(self.ssh_client, "/allowed/evil.txt", b"x")
+
+        self.sftp.file.assert_not_called()
+        self.sftp.close.assert_called_once()
+
+    def test_download_symlink_escape_on_target_rejected(self):
+        """A download resolving outside the sandbox on the target must fail."""
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: self.SANDBOX,
+            "/allowed/secret.txt": "/etc/passwd",
+        })
+
+        with pytest.raises(PathValidationError, match="outside the allowed sandbox"):
+            self.service.download_file(self.ssh_client, "/allowed/secret.txt")
+
+        self.sftp.file.assert_not_called()
+        self.sftp.close.assert_called_once()
+
+    def test_symlink_resolving_inside_sandbox_allowed(self):
+        """A target-side symlink that stays inside the sandbox still works."""
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: self.SANDBOX,
+            "/allowed/link.txt": "/allowed/data/real.txt",
+        })
+
+        self.service.upload_file(self.ssh_client, "/allowed/link.txt", b"data")
+
+        # The transfer uses the resolved path, never the symlink itself.
+        self.sftp.file.assert_called_once_with("/allowed/data/real.txt", "wb")
+
+    def test_sandbox_root_resolved_on_target_not_locally(self):
+        """Containment compares against the target-resolved sandbox root.
+
+        The local realpath of the configured root is "/allowed"; if the
+        check compared against that string instead of the root resolved
+        on the target, the legitimately resolved path would be rejected.
+        """
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: "/srv/sandbox",
+            "/allowed/x.txt": "/srv/sandbox/x.txt",
+        })
+
+        self.service.upload_file(self.ssh_client, "/allowed/x.txt", b"data")
+
+        self.sftp.file.assert_called_once_with("/srv/sandbox/x.txt", "wb")
+
+    # ------------------------------------------------------------------
+    # Non-existent destinations (parent-ancestor fallback)
+    # ------------------------------------------------------------------
+
+    def test_missing_destination_falls_back_to_existing_parent(self):
+        """A not-yet-existing file is resolved via its existing parent."""
+        self.sftp.normalize.side_effect = self._normalizer(
+            {self.SANDBOX: self.SANDBOX, "/allowed": "/allowed"},
+            missing=("/allowed/new.txt",),
+        )
+
+        self.service.upload_file(self.ssh_client, "/allowed/new.txt", b"data")
+
+        self.sftp.file.assert_called_once_with("/allowed/new.txt", "wb")
+
+    def test_missing_destination_falls_back_multiple_ancestors(self):
+        """Resolution walks up until an existing ancestor is found."""
+        self.sftp.normalize.side_effect = self._normalizer(
+            {self.SANDBOX: self.SANDBOX, "/allowed": "/allowed"},
+            missing=(
+                "/allowed/a/b/c.txt",
+                "/allowed/a/b",
+                "/allowed/a",
+            ),
+        )
+
+        self.service.upload_file(self.ssh_client, "/allowed/a/b/c.txt", b"d")
+
+        self.sftp.file.assert_called_once_with("/allowed/a/b/c.txt", "wb")
+
+    # ------------------------------------------------------------------
+    # Fail-closed behaviour
+    # ------------------------------------------------------------------
+
+    def test_non_enoent_resolution_failure_fails_closed(self):
+        """Only ENOENT may fall back; other errors abort the transfer.
+
+        The OSError is wrapped as ``PathValidationError`` so it is
+        reported as a path problem instead of being rewritten into an
+        ``SSHConnectionError`` by the ``connect()`` context manager.
+        """
+
+        def normalize(path):
+            if path == self.SANDBOX:
+                return self.SANDBOX
+            raise IOError(errno.EACCES, "Permission denied")
+
+        self.sftp.normalize.side_effect = normalize
+
+        with pytest.raises(PathValidationError, match="Could not resolve") as exc:
+            self.service.upload_file(self.ssh_client, "/allowed/x.txt", b"d")
+        assert exc.value.__cause__.errno == errno.EACCES
+        self.sftp.file.assert_not_called()
+        self.sftp.close.assert_called_once()
+
+    def test_enoent_up_to_root_fails_closed(self):
+        """If nothing resolves, the transfer must not proceed."""
+
+        def normalize(path):
+            raise IOError(errno.ENOENT, "No such file")
+
+        self.sftp.normalize.side_effect = normalize
+
+        with pytest.raises(PathValidationError, match="Could not resolve"):
+            self.service.upload_file(self.ssh_client, "/allowed/x.txt", b"d")
+        self.sftp.file.assert_not_called()
+
+    def test_non_absolute_resolution_rejected(self):
+        """A relative realpath response from the server fails closed."""
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: self.SANDBOX,
+            "/allowed/x.txt": "allowed/x.txt",
+        })
+
+        with pytest.raises(PathValidationError, match="absolute path"):
+            self.service.upload_file(self.ssh_client, "/allowed/x.txt", b"d")
+        self.sftp.file.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # Default sandbox and resolved-path behaviour
+    # ------------------------------------------------------------------
+
+    def test_default_sandbox_root_skips_remote_resolution(self):
+        """sandbox_root '/' grants full access, so no realpath round trips."""
+        service = FileTransferService()
+
+        service.upload_file(self.ssh_client, "/tmp/x.txt", b"data")
+
+        self.sftp.normalize.assert_not_called()
+        self.sftp.file.assert_called_once_with("/tmp/x.txt", "wb")
+
+    def test_download_resolves_path_but_keeps_original_basename(self):
+        """The transfer reads the resolved path; the reported name is stable."""
+        self.sftp.normalize.side_effect = self._normalizer({
+            self.SANDBOX: self.SANDBOX,
+            "/allowed/link.txt": "/allowed/data/real.txt",
+        })
+        mock_stat = MagicMock()
+        mock_stat.st_size = 5
+        self.sftp.stat.return_value = mock_stat
+        mock_file = MagicMock()
+        mock_file.__enter__.return_value.read.return_value = b"hello"
+        self.sftp.file.return_value = mock_file
+
+        filename, content = self.service.download_file(
+            self.ssh_client, "/allowed/link.txt"
+        )
+
+        assert filename == "link.txt"
+        assert content == b"hello"
+        self.sftp.file.assert_called_once_with("/allowed/data/real.txt", "rb")
