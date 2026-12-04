@@ -6,24 +6,38 @@ backtracking (ReDoS) on operator-supplied ``block_patterns``:
 1. Static analysis (:func:`check_redos_risk`) that scans a pattern source
    string for known dangerous constructs at config load, rejecting clearly
    unsafe patterns before they ever reach runtime.
-2. Safe compilation (:func:`compile_safe_pattern`) that sets the
-   :data:`re.LIMITED_TIME` engine flag when it is available (Python 3.13+).
+2. Safe compilation (:func:`compile_safe_pattern`) that applies the
+   :data:`re.LIMITED_TIME` engine flag on runtimes that expose it.  No
+   CPython release does (checked on 3.13 and 3.14), so this layer is a
+   compatibility guard -- layer 3 is the actual time bound.
 3. A timeout-bounded matcher (:func:`safe_regex_search`) that runs
-   ``compiled.search()`` in a worker thread with a hard wall-clock limit as
-   a last-resort safety net.
+   ``compiled.search()`` on a shared bounded worker pool with a hard
+   wall-clock limit as a last-resort safety net; a search that exceeds the
+   limit (or waits behind saturated workers) raises
+   :class:`~lib.exceptions.RegexTimeoutError` (logged at WARNING), and the
+   authorization layer then fails **closed** -- the command is denied.
 
 These are best-effort heuristics; they are intentionally conservative.  The
 runtime timeout is the true guarantee that no single command evaluation can
-block the authorization thread pool indefinitely.
+block the authorization thread pool indefinitely, and an indeterminate
+check denies the command instead of passing it.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeout
 
-from lib.constants import DEFAULT_REDOGS_TIMEOUT_SECONDS, REDOGS_DANGEROUS_PATTERNS
+from lib.constants import (
+    DEFAULT_REDOGS_TIMEOUT_SECONDS,
+    REDOGS_DANGEROUS_PATTERNS,
+    REDOGS_MATCH_EXECUTOR_MAX_WORKERS,
+    REDOGS_MATCH_EXECUTOR_THREAD_PREFIX,
+)
+from lib.exceptions import RegexTimeoutError
 
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Static analysis
@@ -61,20 +75,21 @@ def check_redos_risk(pattern: str) -> str | None:
 
 
 def compile_safe_pattern(pattern: str, flags: int = 0) -> re.Pattern[str]:
-    """Compile *pattern* with the :data:`re.LIMITED_TIME` flag when available.
+    """Compile *pattern*, applying :data:`re.LIMITED_TIME` where it exists.
 
-    Adds the engine-level time limiting flag (Python 3.13+) on top of any
-    caller-provided *flags* (e.g. ``re.IGNORECASE``).  On interpreters that do
-    not expose ``re.LIMITED_TIME`` the pattern is compiled with *flags* only;
-    the :func:`safe_regex_search` wrapper then remains the safety net.
+    CPython exposes no ``re.LIMITED_TIME`` attribute (checked on 3.13 and
+    3.14), so on today's interpreters the pattern is compiled with *flags*
+    only; the flag is applied purely as a compatibility guard for a runtime
+    that does provide it.  The :func:`safe_regex_search` timeout wrapper is
+    the actual safety net.
 
     Args:
         pattern: The regular expression source to compile.
         flags: Additional compilation flags (defaults to ``0``).
 
     Returns:
-        A compiled :class:`re.Pattern` with the safety flag applied where
-        supported.
+        A compiled :class:`re.Pattern`, with the engine time-limit flag set
+        only where the runtime supports it.
 
     Raises:
         re.error: If *pattern* is not a valid regular expression.
@@ -88,6 +103,19 @@ def compile_safe_pattern(pattern: str, flags: int = 0) -> re.Pattern[str]:
 # Timeout-bounded matching
 # ---------------------------------------------------------------------------
 
+_MATCH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=REDOGS_MATCH_EXECUTOR_MAX_WORKERS,
+    thread_name_prefix=REDOGS_MATCH_EXECUTOR_THREAD_PREFIX,
+)
+"""Shared pool for timeout-bounded pattern matches.
+
+Built once at module import; worker threads spawn lazily on the first
+submit, so importing this module stays free of side effects.  Reusing one
+bounded pool removes the per-call ``ThreadPoolExecutor`` construction and,
+more importantly, bounds the number of workers a pathological pattern can
+occupy (CODE-005).
+"""
+
 
 def safe_regex_search(
     compiled: re.Pattern[str],
@@ -96,12 +124,15 @@ def safe_regex_search(
 ) -> re.Match[str] | None:
     """Run ``compiled.search(text)`` with a hard wall-clock *timeout*.
 
-    The underlying search executes in a single-worker thread.  If it does not
-    return within *timeout* seconds the search is abandoned and ``None`` is
-    returned (the caller treats this as "no match" -- the command is **not**
-    blocked by that pattern).  This is the safe default: a broken pattern
-    must not silently block commands; the operator sees it is not working and
-    repairs it.
+    The search runs on the shared :data:`_MATCH_EXECUTOR` worker pool.  If
+    it does not return within *timeout* seconds -- including time spent
+    queued behind busy workers -- the wait is abandoned and
+    :class:`~lib.exceptions.RegexTimeoutError` is raised.  The caller treats
+    that as an *indeterminate* check and fails **closed** (the command is
+    denied): with a shared pool, returning "no match" on timeout would let
+    an attacker who keeps every worker busy skip the block-pattern deny
+    layer for all clients.  Each timeout is logged at WARNING naming the
+    pattern so the operator can repair it.
 
     Args:
         compiled: A pre-compiled (ideally via :func:`compile_safe_pattern`)
@@ -110,20 +141,33 @@ def safe_regex_search(
         timeout: Maximum seconds to wait for the search to complete.
 
     Returns:
-        The first :class:`re.Match` found, or ``None`` if there is no match
-        or the search exceeded *timeout*.
+        The first :class:`re.Match` found, or ``None`` if there is no match.
+
+    Raises:
+        RegexTimeoutError: If the search does not finish within *timeout*
+            seconds (pattern too slow or the shared pool is saturated).
     """
     def _run() -> re.Match[str] | None:
         return compiled.search(text)
 
-    executor = ThreadPoolExecutor(max_workers=1)
+    future = _MATCH_EXECUTOR.submit(_run)
     try:
-        future = executor.submit(_run)
-        try:
-            return future.result(timeout=timeout)
-        except _FuturesTimeout:
-            # Search did not finish in time -- treat as no match (safe default).
-            return None
-    finally:
-        # Never block the caller waiting for a possibly-hung pattern thread.
-        executor.shutdown(wait=False)
+        return future.result(timeout=timeout)
+    except _FuturesTimeout:
+        # Indeterminate result: fail closed in the caller (deny) rather
+        # than skipping the pattern -- with a shared pool, a "no match"
+        # here would be a global fail-open a saturation attacker could
+        # trigger for every client.
+        logger.warning(
+            "Block pattern %r exceeded the %.2fs match timeout; the check "
+            "is indeterminate (fail-closed).",
+            compiled.pattern,
+            timeout,
+        )
+        # Drop a task that has not started yet; a running search is left to
+        # finish on its worker (the pool bounds how many can pile up).
+        future.cancel()
+        raise RegexTimeoutError(
+            f"pattern {compiled.pattern!r} exceeded the {timeout:.2f}s "
+            "match timeout"
+        ) from None

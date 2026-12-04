@@ -28,6 +28,7 @@ from lib.command_security import (
 )
 from lib.constants import PROTECTED_REDIRECT_TARGET_RE, SUDO_ALLOWED_WILDCARD
 from lib.crypto import hash_api_key, verify_api_key
+from lib.exceptions import RegexTimeoutError
 from lib.redos_protection import compile_safe_pattern, safe_regex_search
 
 logger = logging.getLogger(__name__)
@@ -709,11 +710,36 @@ class AuthorizationManager:
     def _check_block_patterns(self, command: str) -> AuthResult | None:
         """Check *command* against all configured block patterns.
 
-        Returns an :class:`AuthResult` if a pattern matches, or ``None`` if
-        the command passes all patterns.
+        A matching pattern denies the command.  A match that cannot be
+        evaluated within the ReDoS window (timeout, or a saturated shared
+        match pool) is *indeterminate* and therefore denies it as well --
+        skipping the pattern there would let an attacker occupy every
+        match worker and bypass this layer for all clients (fail closed).
+
+        Returns an :class:`AuthResult` with ``allowed=False`` if a pattern
+        matched or the check was indeterminate, or ``None`` if the command
+        passes all patterns.
         """
         for pattern, compiled in self._rules.block_patterns:
-            if safe_regex_search(compiled, command):
+            try:
+                match = safe_regex_search(compiled, command)
+            except RegexTimeoutError:
+                # Fail closed; safe_regex_search already logged the
+                # pattern and timeout at WARNING.
+                logger.debug(
+                    "Command '%s' denied: block pattern '%s' timed out",
+                    command,
+                    pattern,
+                )
+                return AuthResult(
+                    False,
+                    f"block pattern '{pattern}' match timed out; "
+                    "denying (fail-closed)",
+                    f"blocked:{pattern} (timeout)",
+                    "",
+                    None,
+                )
+            if match:
                 logger.debug(
                     "Command '%s' blocked by pattern '%s'", command, pattern
                 )

@@ -205,14 +205,25 @@ backtracking). Three defense layers mitigate this:
    `check_redos_risk()` for known ReDoS-prone constructs (nested quantifiers like
    `(a+)+`, overlapping alternation like `(a|a)+`, and quantified dot-star groups
    like `(.*a){n}`). A risky pattern invalidates the whole config and is rejected.
-2. **`re.LIMITED_TIME`** — where the host Python provides it, block patterns are
-   compiled with the engine's time-limited matching flag so the regex engine
-   itself bounds matching time.
-3. **Hard timeout on match** — every block-pattern match runs through
-   `safe_regex_search()`, which executes the search on a single-worker thread and
-   aborts past a wall-clock timeout. On timeout the match is treated as **no
-   match** (i.e. the command is NOT blocked) so an attacker cannot force a block
-   or starve the executor.
+2. **Engine time limit — compatibility only** — `re.LIMITED_TIME` is applied
+   only where a runtime exposes it. No CPython release does (checked on 3.13
+   and 3.14), so this compile-time flag is **not relied on**; the timeout
+   wrapper in layer 3 is the actual time bound.
+3. **Hard timeout on match — fail closed** — every block-pattern match runs
+   through `safe_regex_search()`, which executes the search on a shared
+   bounded worker pool (`REDOGS_MATCH_EXECUTOR_MAX_WORKERS` threads) and
+   gives up past a wall-clock timeout. A timeout — including time spent
+   queued behind workers still running earlier timed-out searches — raises
+   `RegexTimeoutError`, and the authorization layer **denies the command**:
+   an indeterminate check fails closed rather than being recorded as "no
+   match", so an attacker cannot saturate the shared pool to disable the deny
+   layer for every client. Each timeout is logged at **WARNING** with the
+   offending pattern, so a pattern that stops working is visible to the
+   operator. The trade-off is explicit: a pattern that slips past the layer-1
+   screen yet backtracks pathologically can be used to cause command
+   **denials** (an availability cost), never bypasses. Keep `block_patterns`
+   free of backtracking-prone constructs — the load-time screen rejects the
+   known shapes.
 
 ### 2. Dangerous Shell Patterns
 

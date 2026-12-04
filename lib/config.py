@@ -1150,8 +1150,10 @@ class ConfigManager:
                     field=f"block_patterns[{idx}]",
                 )
             try:
-                # Compile with re.LIMITED_TIME (if available) so the engine
-                # itself enforces a time bound on matching.
+                # Compile via compile_safe_pattern (applies re.LIMITED_TIME
+                # where a runtime provides it -- CPython does not); the
+                # safe_regex_search wall-clock timeout is the actual time
+                # bound on matching.
                 compile_safe_pattern(pat)
             except re.error:
                 raise ConfigValidationError(

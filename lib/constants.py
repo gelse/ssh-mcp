@@ -350,11 +350,30 @@ redirections are blocked independently of the operator-supplied
 DEFAULT_REDOGS_TIMEOUT_SECONDS: float = 0.5
 """Hard timeout (seconds) for regex matching in block pattern checks.
 
-If a compiled pattern does not complete and return within this window, the
-match is treated as a non-match (safe default: the command is **not** blocked
-by that pattern).  The operator should repair the offending pattern; the
-static analysis in :mod:`lib.redos_protection` catches most dangerous
-patterns at config load before they ever reach runtime.
+If a compiled pattern does not complete and return within this window the
+check is *indeterminate*: ``safe_regex_search`` raises ``RegexTimeoutError``
+and the authorization layer denies the command (fail closed -- a timeout
+must not silently disable the block-pattern deny layer).  The operator
+should repair the offending pattern; the static analysis in
+:mod:`lib.redos_protection` catches most dangerous patterns at config load
+before they ever reach runtime.
+"""
+
+REDOGS_MATCH_EXECUTOR_MAX_WORKERS: int = 4
+"""Worker threads in the shared executor used by ``safe_regex_search``.
+
+One bounded pool is built at import time (threads spawn lazily on the first
+submit) and reused for every block-pattern match, instead of constructing —
+and abandoning — a single-use executor per call.  A worker occupied by a
+pathological pattern reduces throughput but never grows past this bound;
+remaining matches time out and fail open as usual (with a WARNING).
+"""
+
+REDOGS_MATCH_EXECUTOR_THREAD_PREFIX: str = "redos-match"
+"""Thread-name prefix for workers of the shared ReDoS match executor.
+
+Makes the pool's threads identifiable in thread dumps (``redos-match_0``,
+``redos-match_1``, …).
 """
 
 REDOGS_DANGEROUS_PATTERNS: tuple[str, ...] = (
