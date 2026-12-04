@@ -192,9 +192,17 @@ that enable injection:
 
 - `$()` — command substitution
 - Backticks — deprecated command substitution
+- `<(...)` / `>(...)` — bash/zsh process substitution, which runs the command
+  inside the parentheses as a hidden subprocess and passes its output (or
+  input) as a file path (`cat <(whoami)`, `ls >(tee /tmp/out)`) — the
+  executed command never appears as a command segment, so it would bypass
+  the allow-list entirely
 - `\n` / `\r` — newline injection
 
 These patterns are **always denied**, regardless of quoting or context.
+Process substitution is matched as the literal substrings `<(` and `>(`,
+which also catches fd-prefixed forms such as `2>(f)`; a plain redirect to a
+path (`ls > /tmp/x`) contains no `>(` and stays unaffected.
 
 ### 3. Command Segmentation
 

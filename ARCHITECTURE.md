@@ -163,7 +163,7 @@ flowchart TD
     TargetCheck -->|"YES"| BlockCheck{"2. block_patterns<br/>safe_regex_search match?"}
 
     BlockCheck -->|"YES"| DenyBlock["DENY<br/>matched_via = 'denied'"]
-    BlockCheck -->|"NO"| DangerCheck{"3. Dangerous patterns<br/>$() backtick newline?"}
+    BlockCheck -->|"NO"| DangerCheck{"3. Dangerous patterns<br/>$() backtick process substitution newline?"}
 
     DangerCheck -->|"YES"| DenyDanger["DENY<br/>matched_via = 'denied'"]
     DangerCheck -->|"NO"| RedirectCheck{"4. Redirection-target<br/>guard triggered?"}
@@ -215,7 +215,7 @@ flowchart TD
 |---|-------|--------|-------------|
 | 1 | Target validation | [`lib/auth.py:238`](lib/auth.py:238) | Reject unknown target IDs |
 | 2 | Block patterns | [`lib/auth.py:244`](lib/auth.py:244) | ReDoS-safe regex via [`safe_regex_search()`](lib/redos_protection.py) |
-| 3 | Dangerous patterns | [`lib/auth.py:249`](lib/auth.py:249) | `$()`, backticks, newlines ([`lib/command_security.py:42`](lib/command_security.py:42)) |
+| 3 | Dangerous patterns | [`lib/auth.py:249`](lib/auth.py:249) | `$()`, backticks, `<(`/`>(` process substitution, newlines ([`lib/command_security.py:42`](lib/command_security.py:42)) |
 | 4 | Redirection guard | [`lib/auth.py:254`](lib/auth.py:254) | Output redirections into protected pseudofilesystem paths |
 | 5 | Segmentation | [`lib/auth.py:259`](lib/auth.py:259) | [`strip_redirects()`](lib/command_security.py) → [`split_command_segments()`](lib/command_security.py:70) (split on `\|&;`); each segment runs the full chain recursively |
 | 6 | Default rules | [`lib/auth.py:276`](lib/auth.py:276) | Default allow/deny rules matching any client |

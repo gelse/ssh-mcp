@@ -28,6 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Bash/zsh process substitution (`<(…)` / `>(…)`) is now an
+  unconditionally dangerous pattern: `cat <(whoami)` and `ls >(cat)`
+  executed arbitrary commands under an allow-listed base command, bypassing
+  the command allow-list entirely (SEC-001).
 - Sudoers generation validates every interpolated name and path against
   `SUDOERS_*` patterns; `commands: ["*"]` with `sudo_allowed: ["*"]` is
   skipped rather than rendered as `ALL`.

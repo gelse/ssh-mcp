@@ -42,9 +42,10 @@ _CHAINING_OPS = {"|", "||", "&", "&&", ";"}
 def check_dangerous_patterns(command: str) -> list[str]:
     """Scan *command* for shell metacharacters that enable injection.
 
-    Detects command substitution (``$()``), backtick substitution, and
-    line-break injection.  These patterns are unconditionally dangerous
-    regardless of quoting or context.
+    Detects command substitution (``$()``), backtick substitution, shell
+    process substitution (``<(...)`` / ``>(...)``), and line-break
+    injection.  These patterns are unconditionally dangerous regardless
+    of quoting or context.
 
     Args:
         command: The raw command string to scan.
@@ -59,6 +60,10 @@ def check_dangerous_patterns(command: str) -> list[str]:
         found.append("$() command substitution")
     if "`" in command:
         found.append("backtick substitution")
+    if "<(" in command:
+        found.append("process substitution '<('")
+    if ">(" in command:
+        found.append("process substitution '>('")
     if "\n" in command:
         found.append("newline injection")
     if "\r" in command:

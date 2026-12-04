@@ -1360,6 +1360,58 @@ class TestAuthorizationFlows:
         text = "".join(item.get("text", "") for item in content)
         assert "not authorized" in text.lower()
 
+    def test_process_substitution_blocked(self, mcp_url: str, switch_config):
+        """SEC-001: `<(`/`>(` process substitution is rejected even when the
+        base command is allow-listed."""
+        config = _make_valid_config(TEST_SSH_SERVERS)
+        config["block_patterns"] = []
+        config["allowed_commands"]["default"] = [
+            {"targets": ["*"], "commands": ["cat", "ls", "hostname", "date", "echo"]}
+        ]
+        switch_config(config, {"cat", "ls", "hostname", "date", "echo"})
+
+        for command in ("cat <(/etc/hostname)", "ls >(cat)"):
+            result = _mcp_request(
+                mcp_url,
+                "tools/call",
+                {
+                    "name": "ssh_execute_command",
+                    "arguments": {
+                        "server_name": "testbox",
+                        "command": command,
+                        "timeout": 10,
+                    },
+                },
+            )
+            if "result" in result:
+                result = result["result"]
+            content = result.get("content", [])
+            text = "".join(item.get("text", "") for item in content)
+            assert "not authorized" in text.lower(), (
+                f"process substitution not denied: {command!r} -> {text!r}"
+            )
+
+        # The same allow-listed commands still run without <( / >(
+        result = _mcp_request(
+            mcp_url,
+            "tools/call",
+            {
+                "name": "ssh_execute_command",
+                "arguments": {
+                    "server_name": "testbox",
+                    "command": "hostname",
+                    "timeout": 10,
+                },
+            },
+        )
+        if "result" in result:
+            result = result["result"]
+        content = result.get("content", [])
+        text = "".join(item.get("text", "") for item in content)
+        assert "not authorized" not in text.lower(), (
+            f"allow-listed 'hostname' unexpectedly denied: {text!r}"
+        )
+
     def test_command_allowed_by_api_key(self, mcp_url: str, switch_config):
         """A command only allowed via API key fails without it and passes with it."""
         config = setup_config_with_api_keys(
