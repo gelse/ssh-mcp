@@ -245,7 +245,7 @@ class AuthorizationManager:
         if block_result is not None:
             return block_result
 
-        # 2b. Check dangerous shell patterns ($(), backticks, newlines)
+        # 2b. Check dangerous shell patterns ($(), backticks, <(/>( process substitution, newlines)
         dangerous = self._check_dangerous_patterns(command)
         if dangerous is not None:
             return dangerous

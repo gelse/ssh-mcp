@@ -240,6 +240,54 @@ class TestCheckCommandBlockPatterns:
 
 
 # ---------------------------------------------------------------------------
+# TestCheckCommandProcessSubstitution
+# ---------------------------------------------------------------------------
+
+
+class TestCheckCommandProcessSubstitution:
+    """SEC-001: ``<(...)`` / ``>(...)`` process substitution is unconditionally
+    dangerous, even when every part of it is allow-listed."""
+
+    @pytest.fixture
+    def am_allow_cat(self, tmp_path):
+        """Auth manager whose allow-list contains cat/ls/hostname — so a deny
+        can only come from the dangerous-pattern layer, never the rules."""
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["default"] = [
+            {"targets": ["*"], "commands": ["cat", "ls", "hostname"]}
+        ]
+        return _make_auth_manager(tmp_path, cfg)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat <(whoami)",
+            "cat <(id -u)",
+            "ls >(cat)",
+            "hostname <(whoami)",
+        ],
+    )
+    def test_process_substitution_denied_as_dangerous(self, am_allow_cat, command):
+        result = am_allow_cat.check_command(command, "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "blocked:dangerous-patterns"
+        assert "blocked: dangerous shell pattern(s)" in result.reason
+        assert "process substitution" in result.reason
+
+    def test_allow_listed_plain_cat_still_allowed(self, am_allow_cat):
+        """The same allow-listed commands stay usable without <(/>(."""
+        result = am_allow_cat.check_command("cat /etc/hostname", "knubbel")
+        assert result.allowed is True
+        assert result.matched_via == "default"
+
+    def test_plain_redirect_still_allowed(self, am_allow_cat):
+        """A normal output redirect must not be mistaken for >(."""
+        result = am_allow_cat.check_command("ls -la > /tmp/out", "knubbel")
+        assert result.allowed is True
+        assert result.matched_via == "default"
+
+
+# ---------------------------------------------------------------------------
 # TestBlockPatternReDoSProtection
 # ---------------------------------------------------------------------------
 
