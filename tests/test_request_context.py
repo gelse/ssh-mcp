@@ -54,7 +54,7 @@ class TestExtractIp:
     # --- X-Forwarded-For scenarios (trusted proxy) -----------------------
 
     def test_xff_single_ipv4(self):
-        """Leftmost IPv4 in X-Forwarded-For is returned from a trusted proxy."""
+        """A single-hop X-Forwarded-For from a trusted proxy is returned."""
         req = _make_mock_request(
             x_forwarded_for="10.0.0.55", client_host=_TRUSTED_PROXY
         )
@@ -63,8 +63,13 @@ class TestExtractIp:
         )
         assert result == "10.0.0.55"
 
-    def test_xff_multiple_ips_returns_leftmost(self):
-        """When X-Forwarded-For has multiple proxies, the first (leftmost) is used."""
+    def test_xff_multiple_ips_returns_rightmost_untrusted(self):
+        """Append-style: the rightmost hop not in trusted_proxies wins.
+
+        The closest proxy appends the real client at the end of the
+        chain, so client-supplied entries further left must not be
+        selectable (SEC-002).
+        """
         req = _make_mock_request(
             x_forwarded_for="192.168.1.10, 10.0.0.1, 172.16.0.1",
             client_host=_TRUSTED_PROXY,
@@ -72,7 +77,44 @@ class TestExtractIp:
         result = RequestContextMiddleware._extract_ip(
             req, trusted_proxies=[_TRUSTED_PROXY]
         )
-        assert result == "192.168.1.10"
+        assert result == "172.16.0.1"
+
+    def test_xff_spoofed_leftmost_cannot_override_real_client(self):
+        """'spoofed, real' resolves to the proxy-appended rightmost hop.
+
+        Acceptance case for SEC-002: the client sent 203.0.113.9 itself;
+        the trusted proxy appended the real client 198.51.100.7.
+        """
+        req = _make_mock_request(
+            x_forwarded_for="203.0.113.9, 198.51.100.7",
+            client_host=_TRUSTED_PROXY,
+        )
+        result = RequestContextMiddleware._extract_ip(
+            req, trusted_proxies=[_TRUSTED_PROXY]
+        )
+        assert result == "198.51.100.7"
+
+    def test_xff_skips_trusted_intermediary_hops(self):
+        """A rightmost hop that is itself a trusted proxy is skipped."""
+        req = _make_mock_request(
+            x_forwarded_for="198.51.100.7, 192.0.2.55",
+            client_host=_TRUSTED_PROXY,
+        )
+        result = RequestContextMiddleware._extract_ip(
+            req, trusted_proxies=[_TRUSTED_PROXY, "192.0.2.55"]
+        )
+        assert result == "198.51.100.7"
+
+    def test_xff_all_hops_trusted_falls_back_to_leftmost(self):
+        """When every hop is a trusted proxy, the leftmost hop is used."""
+        req = _make_mock_request(
+            x_forwarded_for="192.0.2.55, 192.0.2.66",
+            client_host=_TRUSTED_PROXY,
+        )
+        result = RequestContextMiddleware._extract_ip(
+            req, trusted_proxies=[_TRUSTED_PROXY, "192.0.2.55", "192.0.2.66"]
+        )
+        assert result == "192.0.2.55"
 
     def test_xff_with_port_stripped(self):
         """IPv4 with port notation (e.g. '192.168.1.10:443') is treated as single IP."""
@@ -106,9 +148,9 @@ class TestExtractIp:
         assert result == "2001:db8::1"
 
     def test_xff_multiple_with_ipv6(self):
-        """Multiple entries with IPv6 as original client."""
+        """Multiple entries with IPv6 as the rightmost (real) client."""
         req = _make_mock_request(
-            x_forwarded_for="fe80::1, 10.0.0.1, 192.168.1.1",
+            x_forwarded_for="10.0.0.1, 192.168.1.1, fe80::1",
             client_host=_TRUSTED_PROXY,
         )
         result = RequestContextMiddleware._extract_ip(
@@ -182,8 +224,9 @@ class TestExtractIp:
 
     # --- Malformed X-Forwarded-For ---------------------------------------
 
-    def test_xff_leading_trailing_whitespace_trimmed(self):
-        """Whitespace around the leftmost X-Forwarded-For entry is trimmed."""
+    def test_xff_whitespace_trimmed_and_trusted_hop_skipped(self):
+        """Whitespace is trimmed and a rightmost hop that is the trusted
+        proxy itself (chained proxies append their own address) is skipped."""
         req = _make_mock_request(
             x_forwarded_for="  10.0.0.55  , 203.0.113.10", client_host=_TRUSTED_PROXY
         )
@@ -192,11 +235,19 @@ class TestExtractIp:
         )
         assert result == "10.0.0.55"
 
-    def test_xff_empty_first_entry_falls_back(self):
-        """An empty leftmost X-Forwarded-For entry is not a valid IP."""
+    def test_xff_empty_leftmost_entry_skipped(self):
+        """Empty entries are dropped; the remaining valid hop is used."""
         req = _make_mock_request(
             x_forwarded_for=", 10.0.0.1", client_host=_TRUSTED_PROXY
         )
+        result = RequestContextMiddleware._extract_ip(
+            req, trusted_proxies=[_TRUSTED_PROXY]
+        )
+        assert result == "10.0.0.1"
+
+    def test_xff_only_empty_entries_falls_back(self):
+        """A header with no usable entry falls back to FALLBACK_CLIENT_IP."""
+        req = _make_mock_request(x_forwarded_for=" , , ", client_host=_TRUSTED_PROXY)
         result = RequestContextMiddleware._extract_ip(
             req, trusted_proxies=[_TRUSTED_PROXY]
         )

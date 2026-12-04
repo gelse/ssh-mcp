@@ -39,8 +39,12 @@ Client  ──[HTTPS]──►  Reverse Proxy  ──[HTTP]──►  mcp-ssh :8
 The reverse proxy should:
 
 - Terminate TLS with a valid certificate.
-- Strip the `X-Forwarded-For` header from untrusted sources and set it to the
-  real client IP.
+- Forward `X-Forwarded-For` so that it **ends with the real client IP** and
+  list the proxy itself in `settings.trusted_proxies`. Both styles are
+  handled: *overwrite* (`proxy_set_header X-Forwarded-For $remote_addr;`)
+  and *append* (`$proxy_add_x_forwarded_for`, Traefik's default). Never
+  pass a client-supplied header through unmodified — the server selects
+  the rightmost untrusted hop, which must be the real client.
 - (Optional) Enforce IP allowlisting for the `/mcp` path at the proxy level.
 
 ### Client IP Extraction
@@ -56,6 +60,28 @@ sources, in order:
 2. **Direct peer IP** (`request.client.host`) — used whenever the header is
    absent, untrusted, malformed, or empty.
 
+When the header is honored, the client address is selected as the
+**rightmost untrusted hop**:
+
+- The comma-separated hops are walked from the right — the end the closest
+  proxy appended — and the first valid address that is **not** in
+  `trusted_proxies` is used. Hops that are themselves trusted proxies
+  (intermediary proxies in a chain append their own address) and malformed
+  hops are skipped.
+- This is correct for both proxy styles: *overwrite* proxies
+  (`proxy_set_header X-Forwarded-For $remote_addr;`) present a single hop,
+  and *append* proxies (Traefik's default, nginx
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) present
+  `<client-supplied…, real-client>`, where the rightmost untrusted hop is
+  the real client. A client that sends `X-Forwarded-For: 10.1.2.3` through
+  such a proxy therefore resolves to the proxy-appended real client —
+  spoofed values cannot choose the IP used for network authorization,
+  rate-limit keying, or audit logging.
+- If every hop is a trusted proxy, the leftmost hop is used. If the header
+  carries no usable entry at all, `FALLBACK_CLIENT_IP` is used — the direct
+  peer is deliberately *not* used as a fallback in that case, because it
+  would be the proxy itself.
+
 The extracted value is always normalized and validated using the standard
 library `ipaddress` module:
 
@@ -65,8 +91,9 @@ library `ipaddress` module:
 - **IPv4-mapped IPv6 is collapsed.** `::ffff:192.168.1.1` is normalized to
   `192.168.1.1` so that IPv4 addresses carried over IPv6 do not bypass
   IPv4-based allowlists or rate-limit keys.
-- **Whitespace is trimmed.** Leading/trailing whitespace around the first
-  `X-Forwarded-For` entry is removed before validation.
+- **Whitespace is trimmed.** Leading/trailing whitespace around each
+  `X-Forwarded-For` entry is removed before validation; empty entries are
+  dropped.
 - **Untrusted headers are ignored.** If the direct peer is not in
   `trusted_proxies`, the `X-Forwarded-For` header is never honored, defeating
   spoofed-header attacks against the rate limiter and network authorization.

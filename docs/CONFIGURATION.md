@@ -220,7 +220,26 @@ See [Observability](OBSERVABILITY.md) for log target configuration.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `watcher_debounce_seconds` | float | `2.0` | Delay between config reloads |
-| `trusted_proxies` | list | `[]` | Reverse proxy IPs for X-Forwarded-For |
+| `trusted_proxies` | list | `[]` | Reverse proxy IPs trusted for `X-Forwarded-For` (see below) |
+
+`trusted_proxies` lists the IPs of reverse proxies whose
+`X-Forwarded-For` header is honored. Entries must be valid IP addresses;
+they are validated and normalized (IPv4-mapped IPv6 collapsed) at config
+load. The header is
+ignored entirely — even from a trusted peer — when the list is empty (the
+default), so the direct peer IP is always used until proxies are configured.
+
+When honored, the client IP is selected as the **rightmost hop that is not
+in `trusted_proxies`** (hops that are themselves trusted intermediary
+proxies are skipped; if every hop is trusted the leftmost is used). This
+works for both overwrite-style proxies (nginx `$remote_addr`) and
+append-style proxies (nginx `$proxy_add_x_forwarded_for`, Traefik's
+default), so a client-supplied `X-Forwarded-For` value cannot choose the IP
+used for network authorization, rate limiting, or audit logging. List
+every proxy that can appear in the forwarding chain — each of them must
+also be configured to append or overwrite the real client address, never
+forward a client-supplied header through unmodified. See
+[Security](SECURITY.md) → Client IP Extraction for the full rule.
 
 ---
 

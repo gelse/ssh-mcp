@@ -288,7 +288,8 @@ sequenceDiagram
    - Rate-limit check (sliding-window, per-IP) — returns `429` with
      `Retry-After` header on violation; `/health` is exempt.
    - Trusted-proxy-aware `X-Forwarded-For` extraction — only honored when
-     the direct peer is in the configured `trusted_proxies` list.
+     the direct peer is in the configured `trusted_proxies` list; the
+     client is the rightmost hop that is not itself a trusted proxy.
    - API key extraction from `X-API-Key` header or `Authorization: Bearer`
      header.
    - Request ID from `X-Request-ID` header or freshly generated UUID.
