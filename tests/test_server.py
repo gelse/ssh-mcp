@@ -516,8 +516,12 @@ class TestExtractClientIP:
             request.client.host = client_host
         return request
 
-    def test_uses_leftmost_forwarded_for(self):
-        """X-Forwarded-For leftmost entry is the original client."""
+    def test_uses_rightmost_untrusted_forwarded_for(self):
+        """The rightmost hop not in trusted_proxies is the real client.
+
+        The trusted proxy's own address (appended rightmost in a chain)
+        is skipped; the client-supplied entry remains (SEC-002).
+        """
         request = self._make_request(
             headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
             client_host="10.0.0.1",

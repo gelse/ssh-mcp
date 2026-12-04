@@ -32,6 +32,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   unconditionally dangerous pattern: `cat <(whoami)` and `ls >(cat)`
   executed arbitrary commands under an allow-listed base command, bypassing
   the command allow-list entirely (SEC-001).
+- `X-Forwarded-For` is now resolved by walking **rightmost-untrusted-hop**
+  instead of taking the leftmost entry: behind an append-style proxy
+  (Traefik, nginx `$proxy_add_x_forwarded_for`) any client could choose
+  the IP used for network-rule authorization, rate-limit keying, and
+  audit logs (SEC-002).
 - Sudoers generation validates every interpolated name and path against
   `SUDOERS_*` patterns; `commands: ["*"]` with `sudo_allowed: ["*"]` is
   skipped rather than rendered as `ALL`.
