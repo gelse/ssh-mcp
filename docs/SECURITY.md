@@ -483,6 +483,43 @@ the transfer itself, and the upload handler's follow-up `chmod` are
 separate operations on the target.  This residual TOCTOU exists no matter
 where the check runs.
 
+### Upload destination prefixes
+
+Uploads carry a second, independent policy control:
+`settings.sftp.upload_allowed_prefixes`, defaulting to
+`["/tmp", "/home"]`.  Every prefix must be an absolute path; matching
+is component-boundary aware (`/tmpfoo` is **not** under `/tmp`) and the
+policy applies **to uploads only** — downloads are governed by
+`sandbox_root` alone.
+
+The check runs twice, mirroring how the sandbox is enforced:
+
+1. A cheap raw-path pass inside `_validate_path()` — alongside the pure
+   string layers, before any connection is opened — rejects a
+   destination outside every prefix with the distinct error type
+   `UploadPrefixError` ("Upload destination not allowed").
+2. After the SFTP session is open and `_validate_remote_path()` has
+   passed, the destination **and every prefix** are resolved on the
+   target with the same `realpath` semantics as layer 7, and the
+   resolved destination must fall under a resolved prefix.  The
+   transfer then writes to the resolved path, so a symlink on the
+   target leading from an allowed prefix to somewhere else is rejected
+   even when the raw path passed the first pass — and a link swapped in
+   after validation cannot redirect the write.
+
+Resolution fails closed: a non-absolute resolution result rejects the
+upload.  `[]` disables the policy entirely and `["/"]` allows every
+absolute destination.  Like `sandbox_root`, the setting is read once at
+startup — restart mcp-ssh after changing it; a config hot-reload alone
+does not apply it.
+
+Unlike `sandbox_root`'s default (no containment), the prefix default
+*does* restrict uploads: a destination such as `/opt/drop.bin` is
+rejected even where the default sandbox would pass.  The earlier check
+was a raw `startswith("/tmp/")` string test that had been removed as
+weak; this two-layer, component-boundary, target-resolved version
+restores the control (SEC-004).
+
 The maximum path length is configured via `settings.sftp.max_path_length` and
 defaults to `4096` bytes. Set to `0` to disable the length check.
 

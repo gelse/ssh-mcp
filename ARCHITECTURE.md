@@ -493,7 +493,7 @@ live in [`lib/constants.py`](lib/constants.py); all exceptions derive from
 | [`lib/connection_pool.py`](lib/connection_pool.py) | `SSHConnectionPool` — per-target pooling, idle eviction, concurrency cap |
 | [`lib/circuit_breaker.py`](lib/circuit_breaker.py) | Per-target `CircuitBreaker` — CLOSED/OPEN/HALF_OPEN state machine |
 | [`lib/ssh_operations.py`](lib/ssh_operations.py) | Standalone SSH functions (check, connect, execute) |
-| [`lib/file_transfer.py`](lib/file_transfer.py) | `FileTransferService` — SFTP upload/download with 8-layer path validation, sandbox resolved on the SSH target |
+| [`lib/file_transfer.py`](lib/file_transfer.py) | `FileTransferService` — SFTP upload/download with 8-layer path validation, upload prefix policy, sandbox resolved on the SSH target |
 | [`lib/request_context.py`](lib/request_context.py) | `RequestContextMiddleware` — IP, API key, request ID, rate limiting |
 | [`lib/rate_limiter.py`](lib/rate_limiter.py) | `RateLimiter` — sliding-window per-IP rate limiting |
 | [`lib/health.py`](lib/health.py) | `GET /health` endpoint (pool stats, config status) |

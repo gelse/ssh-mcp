@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Upload destination policy `settings.sftp.upload_allowed_prefixes`
+  (default `["/tmp", "/home"]`): uploads must stay under one of the
+  configured prefixes, matched on path-component boundaries; `[]`
+  disables the policy, `["/"]` allows every absolute destination.
+  The key is validated at load time and exposed in the dashboard's
+  settings form.  Like the other SFTP keys it is read once at startup —
+  restart mcp-ssh after changing it.
 - Sudoers drop-in generator: `GET /api/config/ssh_targets/{name}/sudoers`
   turns the configured `sudo_allowed` grants into an `/etc/sudoers.d` file
   with paths resolved on the host; response lists resolved, unresolved,
@@ -35,6 +42,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Upload destinations are restricted to allowed path prefixes again
+  (SEC-004): the control removed earlier as "weak" (a raw
+  `startswith("/tmp/")` string test that also matched `/tmpfoo`) is
+  restored as two layers — a component-boundary check on the raw path
+  before any connection is opened, and an authoritative check that
+  resolves the destination **and** the prefixes on the SSH target after
+  the SFTP session opens.  The transfer writes the resolved path, a
+  non-absolute resolution fails closed, and rejections surface as the
+  distinct `UploadPrefixError` error type.  Downloads are unaffected.
 - `sandbox_root` is now enforced against paths resolved **on the SSH
   target**: the check used `os.path.realpath()` inside the mcp-ssh
   process, which shares no filesystem with the target, so a target-side

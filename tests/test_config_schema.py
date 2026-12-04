@@ -89,6 +89,29 @@ class TestSettingsSchema:
         settings_props = schema["$defs"]["settings"]["properties"]
         assert set(settings_props.keys()) == EXPECTED_SETTING_KEYS
 
+    def test_sftp_subkeys_represented(self) -> None:
+        """The sftp sub-object mirrors the keys ConfigManager._validate emits."""
+        schema = _load_schema()
+        sftp_props = schema["$defs"]["settings"]["properties"]["sftp"]["properties"]
+        assert set(sftp_props.keys()) == {
+            "sandbox_root",
+            "max_path_length",
+            "upload_allowed_prefixes",
+        }
+        assert schema["$defs"]["settings"]["properties"]["sftp"][
+            "additionalProperties"
+        ] is False
+
+    def test_upload_allowed_prefixes_schema_shape(self) -> None:
+        """upload_allowed_prefixes is an array of strings with the default list."""
+        schema = _load_schema()
+        prefix_prop = schema["$defs"]["settings"]["properties"]["sftp"][
+            "properties"
+        ]["upload_allowed_prefixes"]
+        assert prefix_prop["type"] == "array"
+        assert prefix_prop["items"]["type"] == "string"
+        assert prefix_prop["default"] == ["/tmp", "/home"]
+
 
 class TestRuleSudoAllowedSchema:
     """The ``rule`` $defs block declares the ``sudo_allowed`` property."""

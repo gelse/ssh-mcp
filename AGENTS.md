@@ -372,7 +372,8 @@ Read [`docs/SECURITY.md`](docs/SECURITY.md) **before** modifying: [`lib/crypto.p
 **Key rules:**
 - Never log raw API keys, passwords, or private key material (not even at debug level).
 - `key_hash` is the only stored form of an API key; the plaintext is returned once, at creation.
-- Upload paths must start with `/tmp/` or `/home/`.
+- Upload paths must stay under `settings.sftp.upload_allowed_prefixes` (default `/tmp/` and `/home/`),
+  enforced on the raw path and on the target-resolved path.
 - Error responses must not leak internal paths, stack traces, or credentials.
 - Anything written into a sudoers line must match the `SUDOERS_*` patterns first.
 - Redact `password`/`private_key`/`key_hash` from anything that leaves a process boundary — API responses, logs,
