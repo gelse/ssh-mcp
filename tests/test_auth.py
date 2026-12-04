@@ -456,6 +456,30 @@ class TestMultiTokenRuleMatching:
         for cmd in ("docker ps", "docker ps -a"):
             assert am.check_command(cmd, "knubbel").allowed is True, cmd
 
+    def test_single_token_entry_matches_whole_tokens_only(self, tmp_path):
+        """Entry "ls" allows "ls -la" but never the substring "lsfoo"."""
+        cfg = self._config_with_commands(["ls"])
+        am = _make_auth_manager(tmp_path, cfg)
+        # Single-token regression: arguments continue the prefix.
+        assert am.check_command("ls -la", "knubbel").allowed is True
+        # No substring widening: the command must share whole tokens.
+        result = am.check_command("lsfoo", "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "denied"
+
+    def test_shell_wrapped_inner_command_is_denied(self, tmp_path):
+        """sh -c '<allowed>' is denied — the wrapped text is not the segment.
+
+        Only the segment's own token sequence is compared, and it starts
+        with ``sh``, which no rule lists; the quoted body stays a single
+        token behind ``-c`` and never forms the allowed prefix.
+        """
+        cfg = self._config_with_commands(["btrfs filesystem show"])
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command("sh -c 'btrfs filesystem show'", "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "denied"
+
     def test_quoted_arguments_are_tokenized(self, tmp_path):
         """Quoting in the command does not break prefix matching."""
         cfg = self._config_with_commands(["docker ps"])
@@ -502,6 +526,20 @@ class TestMultiTokenRuleMatching:
 
         # Control: the same command runs without sudo.
         assert am.check_command("docker ps -a", "knubbel").allowed is True
+
+    def test_sudo_wildcard_allows_multi_token_entry(self, tmp_path):
+        """sudo_allowed: [\"*\"] grants sudo for a multi-token entry too."""
+        cfg = self._config_with_commands(
+            ["btrfs filesystem show"], sudo_allowed=["*"]
+        )
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command(
+            "btrfs filesystem show /mnt/x", "knubbel", sudo=True
+        )
+        assert result.allowed is True
+        assert result.sudo_allowed is True
+        assert result.sudo_denied is False
+        assert result.matched_via == "default"
 
     # -- layers other than default --
 
