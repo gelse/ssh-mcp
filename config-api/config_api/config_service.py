@@ -19,13 +19,22 @@ from pathlib import Path
 from config_api.mcp_client import MCPClient, MCPClientError, MCPToolError
 from lib.config import ConfigManager
 from lib.constants import (
+    API_KEY_SEED_COMMAND,
     DEFAULT_CONFIG_DIR,
     DEFAULT_CONFIG_FILENAME,
     DEFAULT_SSH_KEY_FILENAME,
     RESTRICTED_FILE_MODE,
+    SUDOERS_RESOLVE_TIMEOUT_SECONDS,
     TARGET_NAME_PATTERN,
 )
+from lib.crypto import generate_api_key, hash_api_key
 from lib.exceptions import ConfigValidationError
+from lib.sudoers import (
+    collect_sudo_grants,
+    is_sudoers_path,
+    render_sudoers,
+    sudoers_filename,
+)
 
 # Attempt to import ssh_operations for direct SSH calls (unified mode).
 # In standalone mode, this import will fail and MCPClient is used instead.
@@ -35,6 +44,18 @@ except ImportError:
     _ssh_operations_module = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+
+def _has_value(value: object) -> bool:
+    """Return whether *value* counts as a configured secret.
+
+    Args:
+        value: The raw config value for a secret field.
+
+    Returns:
+        ``True`` for a non-blank string, ``False`` for anything else.
+    """
+    return isinstance(value, str) and value.strip() != ""
 
 
 class ConfigService:
@@ -197,7 +218,8 @@ class ConfigService:
             name: The SSH target identifier.
 
         Returns:
-            The target config dict (password, private_key stripped).
+            The target config dict with ``password`` and ``private_key``
+            stripped, plus ``has_password`` / ``has_private_key``.
 
         Raises:
             KeyError: If the target does not exist.
@@ -207,13 +229,8 @@ class ConfigService:
         targets = config.get("ssh_targets", {})
         if name not in targets:
             raise KeyError(f"SSH target '{name}' not found in config")
-        target = targets[name]
-        # Strip secrets from a single target dict
-        clean = copy.deepcopy(target)
-        if isinstance(clean, dict):
-            for field in self._SECRET_FIELDS:
-                clean.pop(field, None)
-        return clean
+        stripped = self._strip_secrets({"ssh_targets": {name: targets[name]}})
+        return stripped["ssh_targets"][name]
 
     @property
     def _use_direct_ssh(self) -> bool:
@@ -312,6 +329,136 @@ class ConfigService:
                 "exit_code": -1,
                 "checkcommand": checkcommand,
             }
+
+    def generate_sudoers(
+        self,
+        name: str,
+        timeout: int = SUDOERS_RESOLVE_TIMEOUT_SECONDS,
+    ) -> dict:
+        """Build a sudoers drop-in for one SSH target.
+
+        Unions the sudo grants of every rule layer that applies to *name*
+        (see :func:`lib.sudoers.collect_sudo_grants`) and resolves the
+        resulting command names to absolute paths on the target itself.
+
+        Path resolution needs a real connection, so it is only possible in
+        **unified mode**.  In **standalone mode** every command is reported
+        as unresolved and the returned ``notes`` explain why, rather than
+        emitting a file full of guessed paths.
+
+        Args:
+            name: The SSH target identifier.
+            timeout: Connection and command timeout in seconds.
+
+        Returns:
+            A :class:`lib.types.SudoersDocument` dict: ``target``,
+            ``username``, ``host``, ``filename``, ``content`` (empty when
+            nothing resolved), ``resolved``, ``unresolved``, ``skipped``,
+            ``invalid`` and ``notes``.  Multi-token grants reduced to a
+            base binary are each reported as a note, because the emitted
+            spec allows more than the runtime check (sudoers cannot
+            restrict arguments).
+
+        Raises:
+            KeyError: If the target does not exist.
+            FileNotFoundError: If the config file does not exist.
+            MCPSSHError: If the target cannot be reached for path resolution.
+        """
+        target = self.get_ssh_target(name)
+        username = str(target.get("username") or "")
+        host = str(target.get("host") or "")
+        config = self.read_config()
+        allowed_commands = config.get("allowed_commands")
+        if not isinstance(allowed_commands, dict):
+            allowed_commands = {}
+
+        grants = collect_sudo_grants(allowed_commands, name)
+        commands = list(grants["commands"])
+        notes: list[str] = []
+
+        document = {
+            "target": name,
+            "username": username,
+            "host": host,
+            "filename": sudoers_filename(name),
+            "content": "",
+            "resolved": [],
+            "unresolved": [],
+            "skipped": list(grants["skipped"]),
+            "invalid": list(grants["invalid"]),
+            "notes": notes,
+        }
+
+        if grants["invalid"]:
+            notes.append(
+                "Ignored values that are not command names: "
+                + ", ".join(grants["invalid"])
+            )
+
+        for entry, base in grants["broadened"]:
+            notes.append(
+                f"Sudo grant '{entry}' is reduced to '{base}': sudoers "
+                "cannot restrict arguments, so the file is broader than "
+                "the runtime check for this entry."
+            )
+
+        if not commands:
+            notes.append(
+                f"No rule allows any command with sudo on target '{name}'."
+            )
+            return document
+
+        paths: dict[str, str | None] = {}
+        if self._use_direct_ssh:
+            paths = _ssh_operations_module.resolve_command_paths(
+                ssh_client_manager=self._ssh_client_manager,
+                config_manager=self._ssh_config_manager,
+                target_name=name,
+                ssh_key_path=self._ssh_key_path,
+                commands=commands,
+                timeout=timeout,
+            )
+        else:
+            notes.append(
+                "Path resolution needs a direct SSH connection and is "
+                "unavailable in this deployment mode, so no command could "
+                "be resolved."
+            )
+
+        resolved: list[dict] = []
+        unresolved: list[str] = []
+        for command in commands:
+            path = paths.get(command)
+            if path and is_sudoers_path(path):
+                resolved.append({"command": command, "path": path})
+            else:
+                unresolved.append(command)
+                if path:
+                    notes.append(
+                        f"Path for '{command}' ({path}) cannot be written "
+                        "into a sudoers line."
+                    )
+
+        document["resolved"] = resolved
+        document["unresolved"] = unresolved
+
+        if resolved:
+            document["content"] = render_sudoers(
+                target=name,
+                username=username,
+                host=host,
+                resolved=[(entry["command"], entry["path"]) for entry in resolved],
+                unresolved=unresolved,
+                skipped=document["skipped"],
+                broadened=grants["broadened"],
+            )
+        else:
+            notes.append(
+                "No command could be resolved on this host, so no file was "
+                "generated."
+            )
+
+        return document
 
     def get_block_patterns(self) -> list[str]:
         """Read the block_patterns list from the config.
@@ -445,6 +592,16 @@ class ConfigService:
         # Read current config
         current = self.read_config()
 
+        # API keys carry a hash the browser never sees, so they are written
+        # through their own per-key endpoints instead of a round-tripped array.
+        if section == "allowed_commands" and isinstance(data, dict) and "api_keys" in data:
+            raise ConfigValidationError(
+                "'allowed_commands.api_keys' cannot be written through the config "
+                "section endpoint; use POST /config/api_keys, PUT "
+                "/config/api_keys/{name} and DELETE /config/api_keys/{name}",
+                field="allowed_commands.api_keys",
+            )
+
         # Merge allowed_commands sub-keys to preserve untouched siblings
         # (e.g. updating "networks" should not wipe "default" or "api_keys")
         if section == "allowed_commands":
@@ -472,9 +629,12 @@ class ConfigService:
 
         When editing an existing target, empty or missing ``password`` /
         ``private_key`` fields in *target_data* are treated as "keep
-        unchanged" — the existing secret values are preserved.  On
-        creation (new target), at least one credential is still required
-        by the config-schema validation in ``lib/config.py``.
+        unchanged" — the existing secret values are preserved.  An explicit
+        JSON ``null`` for one of them means "delete the stored value", so a
+        credential can be removed without recreating the target.  On
+        creation (new target), and after a removal, at least one credential
+        is still required by the config-schema validation in
+        ``lib/config.py``.
 
         Args:
             name: The SSH target identifier.
@@ -496,10 +656,13 @@ class ConfigService:
 
         if name in targets:
             # --- editing an existing target ---
-            # Preserve existing secrets when the caller sends empty
-            # or omitted password / private_key fields.
+            # An explicit null deletes the stored secret; empty or omitted
+            # fields keep it.
             existing = targets[name]
             for field in self._SECRET_FIELDS:
+                if field in target_data and target_data[field] is None:
+                    del target_data[field]
+                    continue
                 new_value = target_data.get(field)
                 if not new_value or (isinstance(new_value, str) and not new_value.strip()):
                     # Keep the existing secret if present
@@ -507,13 +670,10 @@ class ConfigService:
                         target_data[field] = existing[field]
 
         targets[name] = target_data
-        written = self.write_config(current)
-        target = written["ssh_targets"][name]
-        clean = copy.deepcopy(target)
-        if isinstance(clean, dict):
-            for field in self._SECRET_FIELDS:
-                clean.pop(field, None)
-        return clean
+        self.write_config(current)
+        # Read back from disk: write_config() returns the stripped copy, so
+        # its target no longer carries the credential the flags describe.
+        return self.get_ssh_target(name)
 
     def delete_ssh_target(self, name: str) -> None:
         """Delete a single SSH target.
@@ -534,6 +694,122 @@ class ConfigService:
         if name not in targets:
             raise KeyError(f"SSH target '{name}' not found in config")
         del targets[name]
+        self.write_config(current)
+
+    # ------------------------------------------------------------------
+    # API key operations
+    # ------------------------------------------------------------------
+
+    def create_api_key(self, name: str, target: str) -> dict:
+        """Create an API key with a generated secret and a seeded first rule.
+
+        The plaintext secret is generated here, hashed for storage, and
+        returned to the caller exactly once — it is never written to disk or
+        to the logs. The first rule allows ``ls`` on *target* so the key is
+        usable immediately; further rules are added through
+        :meth:`put_api_key_rules`.
+
+        Args:
+            name: Operator-visible name, unique in ``allowed_commands.api_keys``.
+            target: SSH target for the seeded rule, or ``"*"`` for all targets.
+
+        Returns:
+            ``{"name": ..., "key": <plaintext>, "rules": [...]}``.
+
+        Raises:
+            ValueError: If *name* or *target* is empty or *name* is taken.
+            ConfigValidationError: If the resulting config fails validation
+                (e.g. *target* does not exist).
+            FileNotFoundError: If the config file does not exist.
+        """
+        clean_name = name.strip() if isinstance(name, str) else ""
+        if not clean_name:
+            raise ValueError("API key name is required")
+
+        clean_target = target.strip() if isinstance(target, str) else ""
+        if not clean_target:
+            raise ValueError("Target is required")
+
+        current = self.read_config()
+        allowed = current.setdefault("allowed_commands", {})
+        if not isinstance(allowed, dict):
+            raise ValueError("'allowed_commands' must be an object")
+        keys = allowed.setdefault("api_keys", [])
+        if not isinstance(keys, list):
+            raise ValueError("'allowed_commands.api_keys' must be a list")
+
+        if any(
+            isinstance(entry, dict) and entry.get("name") == clean_name
+            for entry in keys
+        ):
+            raise ValueError(f"API key '{clean_name}' already exists")
+
+        secret = generate_api_key()
+        rules = [{"targets": [clean_target], "commands": [API_KEY_SEED_COMMAND]}]
+        keys.append(
+            {
+                "name": clean_name,
+                "key_hash": hash_api_key(secret),
+                "rules": rules,
+            }
+        )
+
+        self.write_config(current)
+        return {"name": clean_name, "key": secret, "rules": rules}
+
+    def put_api_key_rules(self, name: str, rules: list) -> dict:
+        """Replace the rule list of one API key, keeping its hash untouched.
+
+        Args:
+            name: Name of the API key to update.
+            rules: The new rule list (targets, commands, sudo_allowed).
+
+        Returns:
+            ``{"name": ..., "rules": [...]}``.
+
+        Raises:
+            ValueError: If *rules* is not a list.
+            KeyError: If no API key carries *name*.
+            ConfigValidationError: If the resulting config fails validation
+                (e.g. an empty rule list or an unknown target).
+            FileNotFoundError: If the config file does not exist.
+        """
+        if not isinstance(rules, list):
+            raise ValueError("'rules' must be a list")
+
+        current = self.read_config()
+        keys = current.get("allowed_commands", {}).get("api_keys", [])
+        for entry in keys:
+            if isinstance(entry, dict) and entry.get("name") == name:
+                entry["rules"] = copy.deepcopy(rules)
+                self.write_config(current)
+                return {"name": name, "rules": copy.deepcopy(rules)}
+
+        raise KeyError(f"API key '{name}' not found")
+
+    def delete_api_key(self, name: str) -> None:
+        """Delete one API key by name.
+
+        Args:
+            name: Name of the API key to delete.
+
+        Raises:
+            KeyError: If no API key carries *name*.
+            ConfigValidationError: If the resulting config fails validation.
+            FileNotFoundError: If the config file does not exist.
+        """
+        current = self.read_config()
+        allowed = current.get("allowed_commands", {})
+        keys = allowed.get("api_keys", []) if isinstance(allowed, dict) else []
+        remaining = [
+            entry
+            for entry in keys
+            if not (isinstance(entry, dict) and entry.get("name") == name)
+        ]
+        if len(remaining) == len(keys):
+            raise KeyError(f"API key '{name}' not found")
+
+        allowed["api_keys"] = remaining
         self.write_config(current)
 
     def put_block_pattern(self, index: int, pattern: str) -> list[str]:
@@ -639,6 +915,10 @@ class ConfigService:
         - 'private_key' from each SSH target
         - 'key_hash' from API key entries in allowed_commands
 
+        Each SSH target instead reports ``has_password`` and
+        ``has_private_key``, so the dashboard can offer to remove a stored
+        credential without the value ever leaving the server.
+
         Args:
             config: The config dict to strip secrets from.
 
@@ -652,6 +932,12 @@ class ConfigService:
         if isinstance(targets, dict):
             for target_def in targets.values():
                 if isinstance(target_def, dict):
+                    target_def["has_password"] = _has_value(
+                        target_def.get("password")
+                    )
+                    target_def["has_private_key"] = _has_value(
+                        target_def.get("private_key")
+                    )
                     for field in self._SECRET_FIELDS:
                         target_def.pop(field, None)
 

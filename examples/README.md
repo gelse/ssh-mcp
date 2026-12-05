@@ -43,6 +43,10 @@ curl -sS -X POST http://localhost:9080/mcp \
 > send `initialize`, then `notifications/initialized`, and pass the
 > `Mcp-Session-Id` header on every request. `curl-examples.sh` and the
 > Python client do this for you.
+>
+> Every tool that addresses a machine takes `server_name`, and its value is a
+> target id from `ssh_targets` — the identifier rules list under `targets`.
+> `MCP_SSH_SERVER` in the examples is that id (default `web-server`).
 
 ## Connecting an MCP client
 
@@ -81,14 +85,15 @@ docker compose up -d
 | `192.0.2.x` hosts | all configs | Your real SSH hostnames/IPs |
 | `/app/ssh_key` | key-auth targets | Path to the private key **inside the container** |
 | `REPLACE_ME_OR_USE_SECRETS_JSON` | `config-multi-target.json` | Prefer `secrets.json` or `MCP_SSH_SECRET_PASSWORD_DB_SERVER` over inline passwords |
-| `sha256:0000…0000` | `config-multi-target.json` | A real API-key hash (see below) |
+| `pbkdf2:sha256:100000$0000…$0000…` | `config-multi-target.json` | A real API-key hash (see below) |
 | `REPLACE_WITH_YOUR_API_KEY` | `claude-desktop-config.json` | The raw API key your client sends |
 | `172.18.0.1` | `config-network-auth.json` | Your reverse-proxy IP(s) if behind Traefik/nginx |
 
 ### Generating an API-key hash
 
-Config files never contain raw API keys — only hashes. Generate one with the
-Config API dashboard (hash utility) or directly:
+Config files never contain raw API keys — only hashes. The Config API
+dashboard's API Key Rules tab creates a key and stores its hash for you. To
+write the hash into a config file by hand:
 
 ```bash
 docker compose exec ssh-mcp python -c \

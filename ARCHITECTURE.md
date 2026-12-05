@@ -163,7 +163,7 @@ flowchart TD
     TargetCheck -->|"YES"| BlockCheck{"2. block_patterns<br/>safe_regex_search match?"}
 
     BlockCheck -->|"YES"| DenyBlock["DENY<br/>matched_via = 'denied'"]
-    BlockCheck -->|"NO"| DangerCheck{"3. Dangerous patterns<br/>$() backtick newline?"}
+    BlockCheck -->|"NO"| DangerCheck{"3. Dangerous patterns<br/>$() backtick process substitution newline?"}
 
     DangerCheck -->|"YES"| DenyDanger["DENY<br/>matched_via = 'denied'"]
     DangerCheck -->|"NO"| RedirectCheck{"4. Redirection-target<br/>guard triggered?"}
@@ -177,19 +177,19 @@ flowchart TD
     SegRecurse -->|"any segment denied"| SegDeny["DENY<br/>matched_via from segment"]
     SegRecurse -->|"all segments pass"| DefaultCheck{"6. Default rules<br/>match?"}
 
-    DefaultCheck -->|"match"| SudoDefault{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    DefaultCheck -->|"match"| SudoDefault{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoDefault -->|"YES"| DenySudoDefault["DENY<br/>matched_via = 'default (sudo)'"]
     SudoDefault -->|"NO"| AllowDefault["ALLOW<br/>matched_via = 'default'"]
 
     DefaultCheck -->|"no match"| APIKeyCheck{"7. API key rules<br/>verify_api_key match?"}
 
     APIKeyCheck -->|"no match"| NetworkCheck
-    APIKeyCheck -->|"match: api_key name"| SudoAPI{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    APIKeyCheck -->|"match: api_key name"| SudoAPI{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoAPI -->|"YES"| DenySudoAPI["DENY<br/>matched_via = 'api_key:name (sudo)'"]
     SudoAPI -->|"NO"| AllowAPI["ALLOW<br/>matched_via = 'api_key:name'"]
 
     NetworkCheck{"8. Network rules<br/>CIDR match?"} -->|"no match"| ImplicitDeny
-    NetworkCheck -->|"match: net name (range)"| SudoNet{"sudo and base_cmd<br/>not in sudo_allowed?"}
+    NetworkCheck -->|"match: net name (range)"| SudoNet{"sudo and matched_cmd<br/>not in sudo_allowed?"}
     SudoNet -->|"YES"| DenySudoNet["DENY<br/>matched_via = 'network:name (range) (sudo)'"]
     SudoNet -->|"NO"| AllowNet["ALLOW<br/>matched_via = 'network:name (range)'"]
 
@@ -215,7 +215,7 @@ flowchart TD
 |---|-------|--------|-------------|
 | 1 | Target validation | [`lib/auth.py:238`](lib/auth.py:238) | Reject unknown target IDs |
 | 2 | Block patterns | [`lib/auth.py:244`](lib/auth.py:244) | ReDoS-safe regex via [`safe_regex_search()`](lib/redos_protection.py) |
-| 3 | Dangerous patterns | [`lib/auth.py:249`](lib/auth.py:249) | `$()`, backticks, newlines ([`lib/command_security.py:42`](lib/command_security.py:42)) |
+| 3 | Dangerous patterns | [`lib/auth.py:249`](lib/auth.py:249) | `$()`, backticks, `<(`/`>(` process substitution, newlines ([`lib/command_security.py:42`](lib/command_security.py:42)) |
 | 4 | Redirection guard | [`lib/auth.py:254`](lib/auth.py:254) | Output redirections into protected pseudofilesystem paths |
 | 5 | Segmentation | [`lib/auth.py:259`](lib/auth.py:259) | [`strip_redirects()`](lib/command_security.py) → [`split_command_segments()`](lib/command_security.py:70) (split on `\|&;`); each segment runs the full chain recursively |
 | 6 | Default rules | [`lib/auth.py:276`](lib/auth.py:276) | Default allow/deny rules matching any client |
@@ -288,7 +288,8 @@ sequenceDiagram
    - Rate-limit check (sliding-window, per-IP) — returns `429` with
      `Retry-After` header on violation; `/health` is exempt.
    - Trusted-proxy-aware `X-Forwarded-For` extraction — only honored when
-     the direct peer is in the configured `trusted_proxies` list.
+     the direct peer is in the configured `trusted_proxies` list; the
+     client is the rightmost hop that is not itself a trusted proxy.
    - API key extraction from `X-API-Key` header or `Authorization: Bearer`
      header.
    - Request ID from `X-Request-ID` header or freshly generated UUID.
@@ -469,7 +470,7 @@ gone.
 
 ## 7. File Organization
 
-The [`lib/`](lib/) directory contains 25 focused modules. All magic values
+The [`lib/`](lib/) directory contains 31 focused modules plus `__init__.py`. All magic values
 live in [`lib/constants.py`](lib/constants.py); all exceptions derive from
 [`MCPSSHError`](lib/exceptions.py:17); public symbols are re-exported via
 [`lib/__init__.py`](lib/__init__.py).
@@ -485,13 +486,14 @@ live in [`lib/constants.py`](lib/constants.py); all exceptions derive from
 | [`lib/command_security.py`](lib/command_security.py) | Dangerous pattern detection, command segmentation, redirect stripping |
 | [`lib/sanitize.py`](lib/sanitize.py) | Input sanitization for commands, target names, log strings |
 | [`lib/sudo.py`](lib/sudo.py) | `SudoHandler` — validate, wrap sudo command, password injection |
+| [`lib/sudoers.py`](lib/sudoers.py) | Pure sudoers drop-in generator: grant union, filename, single-line renderer |
 | [`lib/redos_protection.py`](lib/redos_protection.py) | Safe regex compilation and ReDoS-resistant matching |
 | [`lib/crypto.py`](lib/crypto.py) | PBKDF2-HMAC-SHA256 API-key hashing and constant-time verify |
 | [`lib/ssh_client.py`](lib/ssh_client.py) | `SSHClientManager` — connect, retry, circuit-break, key loading |
 | [`lib/connection_pool.py`](lib/connection_pool.py) | `SSHConnectionPool` — per-target pooling, idle eviction, concurrency cap |
 | [`lib/circuit_breaker.py`](lib/circuit_breaker.py) | Per-target `CircuitBreaker` — CLOSED/OPEN/HALF_OPEN state machine |
 | [`lib/ssh_operations.py`](lib/ssh_operations.py) | Standalone SSH functions (check, connect, execute) |
-| [`lib/file_transfer.py`](lib/file_transfer.py) | `FileTransferService` — SFTP upload/download with 7-layer path validation |
+| [`lib/file_transfer.py`](lib/file_transfer.py) | `FileTransferService` — SFTP upload/download with 8-layer path validation, upload prefix policy, sandbox resolved on the SSH target |
 | [`lib/request_context.py`](lib/request_context.py) | `RequestContextMiddleware` — IP, API key, request ID, rate limiting |
 | [`lib/rate_limiter.py`](lib/rate_limiter.py) | `RateLimiter` — sliding-window per-IP rate limiting |
 | [`lib/health.py`](lib/health.py) | `GET /health` endpoint (pool stats, config status) |
@@ -568,11 +570,17 @@ graph TB
 
 ## Appendix: Tool Summary
 
-| Tool | Read-only | Description |
-|------|-----------|-------------|
-| `ssh_list_servers` | Yes | List configured SSH targets |
-| `ssh_list_allowed_commands` | Yes | List commands allowed for caller + target |
-| `ssh_check_connection` | Yes | Verify SSH connectivity to a target |
-| `ssh_execute_command` | No | Execute a command on a remote server |
-| `ssh_download_file` | Yes | SFTP download from remote to local |
-| `ssh_upload_file` | No | SFTP upload from local to remote |
+Each tool that addresses a machine takes `server_name`, whose value is the
+**target**: a key in `ssh_targets`, the identifier rules match under
+`targets`, and the `target` field in authorization results and logs. Handlers
+pass it through `sanitize_target_name()` into
+[`AuthorizationManager.check_command()`](lib/auth.py:209) as `target`.
+
+| Tool | Arguments | Read-only | Description |
+|------|-----------|-----------|-------------|
+| `ssh_list_servers` | — | Yes | List configured SSH targets |
+| `ssh_list_allowed_commands` | `server_name` | Yes | List commands allowed for caller + target |
+| `ssh_check_connection` | `server_name`, `timeout` | Yes | Verify SSH connectivity to a target |
+| `ssh_execute_command` | `server_name`, `command`, `timeout`, `sudo` | No | Execute a command on a remote server |
+| `ssh_download_file` | `server_name`, `remote_path` | Yes | SFTP download from remote to local |
+| `ssh_upload_file` | `server_name`, `remote_path`, `content`, `permissions` | No | SFTP upload from local to remote |

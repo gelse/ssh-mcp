@@ -30,6 +30,12 @@ volumes:
 Each key is a target identifier (max 128 chars, `[a-zA-Z0-9._-]`).
 Max 1000 targets per config.
 
+The identifier is the **target**. MCP tools take it as their `server_name`
+argument, rules list it under `targets`, and authorization results and logs
+report it as `target` — one identifier under two names. A tool call for
+`server_name: "web-1"` addresses the `web-1` key below; the value is never
+a hostname or alias.
+
 ```json
 {
   "ssh_targets": {
@@ -80,8 +86,9 @@ validated for ReDoS safety at load time.
 
 ## allowed_commands
 
-Three sub-sections: `default` (all clients), `api_keys` (per-key),
-and `networks` (per-CIDR). Each contains an array of rule objects.
+Three sub-sections, all three required: `default` (all clients), `api_keys`
+(per API key), and `networks` (per source CIDR). `api_keys` and `networks`
+may be empty lists; `default` may not.
 
 ```json
 {
@@ -89,23 +96,30 @@ and `networks` (per-CIDR). Each contains an array of rule objects.
     "default": [
       {
         "targets": ["*"],
-        "commands": ["hostname", "uptime", "free", "df"],
-        "sudo_allowed": ["docker", "systemctl"]
+        "commands": ["hostname", "uptime", "free", "df", "systemctl"],
+        "sudo_allowed": ["systemctl"]
       }
     ],
     "api_keys": [
       {
         "name": "deploy-key",
-        "targets": ["web-*"],
-        "commands": ["systemctl restart nginx", "deploy *"],
-        "sudo_allowed": ["*"]
+        "key_hash": "pbkdf2:sha256:100000$<salt>$<hash>",
+        "rules": [
+          {
+            "targets": ["web-1"],
+            "commands": ["systemctl", "journalctl"],
+            "sudo_allowed": ["systemctl"]
+          }
+        ]
       }
     ],
     "networks": [
       {
-        "cidr": "10.0.0.0/8",
-        "targets": ["*"],
-        "commands": ["uptime", "free"]
+        "name": "lan",
+        "range": "10.0.0.0/8",
+        "rules": [
+          { "targets": ["*"], "commands": ["uptime", "free"] }
+        ]
       }
     ]
   }
@@ -114,20 +128,44 @@ and `networks` (per-CIDR). Each contains an array of rule objects.
 
 ### Rule fields
 
+`default` is a list of rules; each `api_keys` and `networks` entry wraps its
+rules in a `rules` list.
+
 | Field | Description |
 |-------|-------------|
-| `targets` | Array of target names or `*` wildcard |
-| `commands` | Array of allowed command prefixes or patterns |
-| `sudo_allowed` | Array of commands allowed with `sudo` (`*` = all) |
+| `targets` | Target ids, or `*` for every target. Each id must exist in `ssh_targets`; prefixes such as `web-*` are not patterns and are rejected |
+| `commands` | Command names, or `*` for every command. A single token (e.g. `systemctl`) matches any command whose base name is that token; multiple tokens (e.g. `btrfs filesystem show`) match only commands beginning with that exact token sequence, so `btrfs filesystem show` allows `btrfs filesystem show /mnt/sdc1` but not `btrfs filesystem usage` |
+| `sudo_allowed` | Names from this rule's `commands` that may run with `sudo`, or `*` for all of them. A name absent from `commands` is rejected |
 
-When `sudo=True` is passed to `ssh_execute_command`, the command's
-base name must appear in `sudo_allowed` (or be `"*"`).
+When `sudo=True` is passed to `ssh_execute_command`, the matched command
+entry — the configured token sequence that allowed the command — must
+appear in `sudo_allowed` (or be `"*"`).
+
+The host still needs matching `/etc/sudoers` entries for those commands.
+The dashboard's **Sudoers** button on each SSH target generates a drop-in
+from exactly these grants — the union of the default, API-key and network
+rules for that target — with paths resolved on the host itself. Because
+sudoers cannot restrict arguments, a multi-token grant such as
+`btrfs filesystem show` is reduced to its base binary in the drop-in —
+broader than the runtime check — and each such reduction is reported in
+the response `notes` and as a `# note:` comment in the file. See
+[Config API & Dashboard](CONFIG-API.md#sudoers-generation).
+
+### API key and network entry fields
+
+| Field | Entry | Description |
+|-------|-------|-------------|
+| `name` | both | Unique name, shown in authorization results (`api_key:<name>`, `network:<name>`) |
+| `key_hash` | `api_keys` | PBKDF2 hash of the key (`pbkdf2:sha256:<iter>$<salt>$<hash>`); never the raw key. Legacy `sha256:` hashes are rejected at load time |
+| `range` | `networks` | IPv4 or IPv6 CIDR; overlapping ranges are rejected at load time |
+| `rules` | both | Non-empty list of rules |
 
 ---
 
 ## settings
 
-All runtime settings with defaults from
+Runtime settings. `settings` must be present with `max_output_length` and
+`command_timeout_max`; every other key falls back to its default from
 [`lib/constants.py`](../lib/constants.py) and
 [`default-config.json`](../default-config.json).
 
@@ -179,15 +217,39 @@ See [Observability](OBSERVABILITY.md) for log target configuration.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `sftp.sandbox_root` | str | `"/"` | Root directory for path validation |
+| `sftp.sandbox_root` | str | `"/"` | Containment root for transfers, resolved on the SSH target (`"/"` = no containment) |
+| `sftp.upload_allowed_prefixes` | list | `["/tmp", "/home"]` | Upload destinations must fall under one prefix, matched on path-component boundaries; `[]` disables the policy, `["/"]` allows everything (uploads only) |
 | `sftp.max_path_length` | int | `4096` | Max remote path length (bytes) |
+
+All SFTP keys are read once at server start (the file-transfer service is
+built during startup), so restart mcp-ssh after changing them — a config
+hot-reload alone does not apply them.
 
 ### Other
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `watcher_debounce_seconds` | float | `2.0` | Delay between config reloads |
-| `trusted_proxies` | list | `[]` | Reverse proxy IPs for X-Forwarded-For |
+| `trusted_proxies` | list | `[]` | Reverse proxy IPs trusted for `X-Forwarded-For` (see below) |
+
+`trusted_proxies` lists the IPs of reverse proxies whose
+`X-Forwarded-For` header is honored. Entries must be valid IP addresses;
+they are validated and normalized (IPv4-mapped IPv6 collapsed) at config
+load. The header is
+ignored entirely — even from a trusted peer — when the list is empty (the
+default), so the direct peer IP is always used until proxies are configured.
+
+When honored, the client IP is selected as the **rightmost hop that is not
+in `trusted_proxies`** (hops that are themselves trusted intermediary
+proxies are skipped; if every hop is trusted the leftmost is used). This
+works for both overwrite-style proxies (nginx `$remote_addr`) and
+append-style proxies (nginx `$proxy_add_x_forwarded_for`, Traefik's
+default), so a client-supplied `X-Forwarded-For` value cannot choose the IP
+used for network authorization, rate limiting, or audit logging. List
+every proxy that can appear in the forwarding chain — each of them must
+also be configured to append or overwrite the real client address, never
+forward a client-supplied header through unmodified. See
+[Security](SECURITY.md) → Client IP Extraction for the full rule.
 
 ---
 
@@ -270,11 +332,10 @@ To force a reload, touch the config file or restart the container.
 
 The config is validated against
 [`config.schema.json`](../config.schema.json) on every load and
-write. Use `make config-test` to run the config-api test suite
-which exercises validation paths.
+write. The config-api test suite exercises validation paths:
 
 ```bash
-make config-test
+cd config-api && ../.venv/bin/python -m pytest tests/
 ```
 
 Invalid configs are rejected with descriptive error messages

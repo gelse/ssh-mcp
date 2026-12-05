@@ -96,14 +96,6 @@ Group/world read or write bits on the secrets file trigger a
 # Auth / Crypto Constants
 # =============================================================================
 
-API_KEY_HASH_PREFIX: str = "sha256:"
-"""Prefix prepended to hex-encoded SHA-256 API-key hashes.
-
-.. deprecated::
-    Newly hashed keys use the PBKDF2 format instead.
-    This prefix remains for backward-compatibility verification only.
-"""
-
 PBKDF2_ALGO: str = "pbkdf2"
 """Algorithm identifier used in the PBKDF2 hash format prefix."""
 
@@ -115,6 +107,15 @@ PBKDF2_ITERATIONS: int = 100_000
 
 PBKDF2_SALT_BYTES: int = 16
 """Length of the random per-key salt in bytes."""
+
+API_KEY_SECRET_BYTES: int = 32
+"""Length of a generated API key secret in bytes (43 URL-safe characters)."""
+
+API_KEY_SEED_COMMAND: str = "ls"
+"""Command seeded into the first rule of a newly created API key."""
+
+API_KEY_SEED_TARGET: str = "*"
+"""Target seeded into the first rule of a newly created API key."""
 
 MAX_TARGET_NAME_LENGTH: int = 128
 """Maximum length (characters) of an SSH target identifier."""
@@ -341,11 +342,30 @@ redirections are blocked independently of the operator-supplied
 DEFAULT_REDOGS_TIMEOUT_SECONDS: float = 0.5
 """Hard timeout (seconds) for regex matching in block pattern checks.
 
-If a compiled pattern does not complete and return within this window, the
-match is treated as a non-match (safe default: the command is **not** blocked
-by that pattern).  The operator should repair the offending pattern; the
-static analysis in :mod:`lib.redos_protection` catches most dangerous
-patterns at config load before they ever reach runtime.
+If a compiled pattern does not complete and return within this window the
+check is *indeterminate*: ``safe_regex_search`` raises ``RegexTimeoutError``
+and the authorization layer denies the command (fail closed -- a timeout
+must not silently disable the block-pattern deny layer).  The operator
+should repair the offending pattern; the static analysis in
+:mod:`lib.redos_protection` catches most dangerous patterns at config load
+before they ever reach runtime.
+"""
+
+REDOGS_MATCH_EXECUTOR_MAX_WORKERS: int = 4
+"""Worker threads in the shared executor used by ``safe_regex_search``.
+
+One bounded pool is built at import time (threads spawn lazily on the first
+submit) and reused for every block-pattern match, instead of constructing —
+and abandoning — a single-use executor per call.  A worker occupied by a
+pathological pattern reduces throughput but never grows past this bound;
+remaining matches time out and fail open as usual (with a WARNING).
+"""
+
+REDOGS_MATCH_EXECUTOR_THREAD_PREFIX: str = "redos-match"
+"""Thread-name prefix for workers of the shared ReDoS match executor.
+
+Makes the pool's threads identifiable in thread dumps (``redos-match_0``,
+``redos-match_1``, …).
 """
 
 REDOGS_DANGEROUS_PATTERNS: tuple[str, ...] = (
@@ -396,6 +416,17 @@ DEFAULT_MAX_SFTP_PATH_LENGTH: int = 4096
 
 Protects against excessively long paths that could trigger filesystem
 or SFTP protocol edge cases.  Set to 0 to disable the length check.
+"""
+
+DEFAULT_UPLOAD_ALLOWED_PREFIXES: tuple[str, ...] = ("/tmp", "/home")
+"""Default ``settings.sftp.upload_allowed_prefixes``.
+
+Upload destinations must live under one of these prefixes, matched on
+path-component boundaries (``/tmp`` never matches ``/tmpfoo``).  An empty
+tuple disables the upload destination policy entirely; ``("/",)`` allows
+every absolute path.  Downloads are never subject to this policy.  Like
+the other ``settings.sftp`` keys, a change only takes effect on restart
+(the ``FileTransferService`` is built once at startup).
 """
 
 # =============================================================================
@@ -468,6 +499,49 @@ When ``"*"`` appears in a rule's ``sudo_allowed``, every command in that
 rule's ``commands`` list is permitted to run with ``sudo``.
 """
 
+# =============================================================================
+# Sudoers Drop-in Generation
+# =============================================================================
+
+SUDOERS_DROPIN_DIR: str = "/etc/sudoers.d"
+"""Directory the generated sudoers file is meant to be installed into."""
+
+SUDOERS_FILENAME_PREFIX: str = "mcp-ssh-"
+"""Prefix of the generated file name.
+
+The remainder is the target identifier with every character outside
+``[A-Za-z0-9_-]`` replaced: sudo silently ignores files in
+:data:`SUDOERS_DROPIN_DIR` whose name contains a dot, and target
+identifiers may.
+"""
+
+SUDOERS_FILENAME_UNSAFE_PATTERN: str = r"[^A-Za-z0-9_-]"
+"""Characters replaced in the generated file name.
+
+Only the file name is sanitized: the document itself holds a single user
+specification naming absolute paths, with no alias names to spell.
+"""
+
+SUDOERS_COMMAND_NAME_PATTERN: str = r"[A-Za-z0-9][A-Za-z0-9._+-]*"
+"""Full-match pattern for a command name taken from the config.
+
+A rule stores the command's base name.  Values outside this set (paths,
+whitespace, shell metacharacters) are reported as unresolved rather than
+interpolated into a sudoers line.
+"""
+
+SUDOERS_PATH_PATTERN: str = r"/[A-Za-z0-9._+/-]*"
+"""Full-match pattern for a resolved absolute path.
+
+sudoers cannot quote a command path, so a path containing whitespace or
+other characters outside this set is reported as unresolved.
+"""
+
+SUDOERS_RESOLVE_TIMEOUT_SECONDS: int = 15
+"""Timeout for the single SSH call that resolves command paths."""
+
+SUDOERS_RESOLVE_MAX_OUTPUT_BYTES: int = 65_536
+"""Maximum output read from the path-resolution call."""
 
 # =============================================================================
 # Rate-Limiting Defaults

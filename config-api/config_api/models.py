@@ -45,6 +45,7 @@ class SFTPSettingsModel(BaseModel):
 
     sandbox_root: str | None = None
     max_path_length: int | None = Field(default=None, ge=1, le=4096)
+    upload_allowed_prefixes: list[str] | None = None
 
 
 class SettingsModel(BaseModel):

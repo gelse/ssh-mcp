@@ -23,6 +23,7 @@ import server
 from lib.auth import AuthorizationManager
 from lib.config import build_default_config
 from lib.constants import (
+    DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     DEFAULT_CHECK_COMMAND,
     DEFAULT_CONFIG_DIR,
     DEFAULT_LOG_DIR,
@@ -211,6 +212,9 @@ def _make_file_transfer_from_config(mgr) -> FileTransferService:
         sandbox_root=sftp_settings.get("sandbox_root", DEFAULT_SFTP_SANDBOX_ROOT),
         max_path_length=sftp_settings.get(
             "max_path_length", DEFAULT_MAX_SFTP_PATH_LENGTH
+        ),
+        upload_allowed_prefixes=sftp_settings.get(
+            "upload_allowed_prefixes", list(DEFAULT_UPLOAD_ALLOWED_PREFIXES)
         ),
     )
 
@@ -516,8 +520,12 @@ class TestExtractClientIP:
             request.client.host = client_host
         return request
 
-    def test_uses_leftmost_forwarded_for(self):
-        """X-Forwarded-For leftmost entry is the original client."""
+    def test_uses_rightmost_untrusted_forwarded_for(self):
+        """The rightmost hop not in trusted_proxies is the real client.
+
+        The trusted proxy's own address (appended rightmost in a chain)
+        is skipped; the client-supplied entry remains (SEC-002).
+        """
         request = self._make_request(
             headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
             client_host="10.0.0.1",
@@ -1663,7 +1671,7 @@ class TestSftpConfigWiring:
     """Tests that SFTP settings are read from config and passed to FileTransferService."""
 
     def test_sftp_settings_read_from_config(self, tmp_path):
-        """sandbox_root and max_path_length from config are read correctly."""
+        """sandbox_root, max_path_length and upload prefixes from config."""
         config = _make_minimal_config(
             settings={
                 "max_output_length": 50000,
@@ -1671,6 +1679,7 @@ class TestSftpConfigWiring:
                 "sftp": {
                     "sandbox_root": "/home/app/sftp",
                     "max_path_length": 2048,
+                    "upload_allowed_prefixes": ["/data"],
                 },
             }
         )
@@ -1678,6 +1687,7 @@ class TestSftpConfigWiring:
         sftp_settings = mgr.data.get("settings", {}).get("sftp", {})
         assert sftp_settings.get("sandbox_root") == "/home/app/sftp"
         assert sftp_settings.get("max_path_length") == 2048
+        assert sftp_settings.get("upload_allowed_prefixes") == ["/data"]
 
     def test_sftp_settings_defaults_when_missing(self, tmp_path):
         """Missing sftp section falls back to sensible defaults."""
@@ -1686,6 +1696,7 @@ class TestSftpConfigWiring:
         sftp_settings = mgr.data.get("settings", {}).get("sftp", {})
         assert sftp_settings.get("sandbox_root", "/") == "/"
         assert sftp_settings.get("max_path_length", 4096) == 4096
+        assert sftp_settings.get("upload_allowed_prefixes") == ["/tmp", "/home"]
 
     def test_file_transfer_service_configured_from_settings(self, tmp_path):
         """FileTransferService receives config values from sftp settings."""
@@ -1696,6 +1707,7 @@ class TestSftpConfigWiring:
                 "sftp": {
                     "sandbox_root": "/tmp/sftp",
                     "max_path_length": 1024,
+                    "upload_allowed_prefixes": ["/srv/data"],
                 },
             }
         )
@@ -1703,17 +1715,32 @@ class TestSftpConfigWiring:
         ft = _make_file_transfer_from_config(mgr)
         assert "/tmp/sftp" in ft._sandbox_root
         assert ft.max_path_length == 1024
+        assert ft._upload_allowed_prefixes == ("/srv/data",)
 
-    def test_weak_upload_path_check_removed(self, tmp_path, monkeypatch):
-        """The old startswith('/tmp/' or '/home/') check no longer blocks uploads.
+    def test_upload_prefix_policy_enforced_and_configurable(
+        self, tmp_path, monkeypatch
+    ):
+        """SEC-004: upload destinations honour settings.sftp.upload_allowed_prefixes.
 
-        Previously, an upload to /opt/file.txt would be rejected with
-        'Upload only allowed to /tmp/ or /home/ paths' even before _validate_path
-        ran.  Now _validate_path is the single enforcement point and
-        /opt/file.txt is accepted when the sandbox is '/' (the default).
+        Replaces the pre-SEC-004 regression test that pinned the old PR #59
+        behaviour (any absolute path accepted under the default '/'
+        sandbox).  The weak ``startswith('/tmp/', '/home/')`` check is back
+        as a configurable, component-boundary, target-resolved policy:
+
+        * default config (['/tmp', '/home']) rejects /opt/file.txt, and
+        * a config with upload_allowed_prefixes: ['/opt'] accepts it.
         """
-        config = _make_minimal_config()
-        # Use a real FileTransferService so _validate_path runs
+        # The upload tool authorises as the 'tee' command; include it so
+        # the request reaches the file-transfer layer at all.
+        config = _make_minimal_config(
+            allowed_commands={
+                "default": [
+                    {"targets": ["*"], "commands": ["hostname", "tee"]},
+                ],
+                "api_keys": [],
+                "networks": [],
+            },
+        )
         mgr = _make_config_manager(tmp_path, config)
         ft = _make_file_transfer_from_config(mgr)
         ssh_cm = MagicMock()
@@ -1724,22 +1751,85 @@ class TestSftpConfigWiring:
             ssh_client_manager=ssh_cm, file_transfer=ft,
         )
 
-        # Mock the SFTP open/put call to succeed
+        # Mock the SFTP open/put call to succeed.
+        # __exit__ must return False: a bare MagicMock() is truthy and
+        # would swallow the UploadPrefixError raised inside the `with`
+        # block, making the handler fall through to a None return.
         mock_sftp = MagicMock()
+        mock_sftp.normalize.side_effect = lambda p: p
         mock_ssh_client = MagicMock()
         mock_ssh_client.open_sftp.return_value = mock_sftp
         ssh_cm.connect.return_value.__enter__ = MagicMock(return_value=mock_ssh_client)
+        ssh_cm.connect.return_value.__exit__ = MagicMock(return_value=False)
 
-        # The old code would reject /opt/file.txt before even reaching SFTP.
-        # Now it should pass path validation and reach the SFTP write.
+        # Default policy: /opt/file.txt must be rejected by the prefix
+        # control (before the SFTP connection is even opened).
         result = fn(
             server_name="testserver",
             remote_path="/opt/file.txt",
             content="aGVsbG8=",
         )
         payload = json.loads(result)
-        # Must NOT contain the old weak-path-check error
+        assert payload["error"] is True
+        assert payload["error_type"] == "UploadPrefixError"
+        # Old weak-check message stays gone (it never comes back verbatim)
         assert "Upload only allowed to /tmp/ or /home/ paths" not in str(payload)
+        mock_sftp.file.assert_not_called()
+
+        # Configured policy: the same upload is accepted when the config
+        # lists the prefix explicitly.
+        config2 = _make_minimal_config(
+            allowed_commands=config["allowed_commands"]
+        )
+        config2["settings"]["sftp"] = {"upload_allowed_prefixes": ["/opt"]}
+        mgr2 = _make_config_manager(tmp_path, config2)
+        ft2 = _make_file_transfer_from_config(mgr2)
+        assert ft2._upload_allowed_prefixes == ("/opt",)
+        fn2, _fl, _sl, _as, _ss = _wire_tool(
+            tmp_path, config2, monkeypatch, "ssh_upload_file",
+            ssh_client_manager=ssh_cm, file_transfer=ft2,
+        )
+        mock_sftp.reset_mock()
+        result2 = fn2(
+            server_name="testserver",
+            remote_path="/opt/file.txt",
+            content="aGVsbG8=",
+        )
+        # Success responses are plain text ("OK: Uploaded …"), not JSON.
+        assert result2.startswith("OK: Uploaded"), result2
+        mock_sftp.file.assert_called_once_with("/opt/file.txt", "wb")
+
+    def test_default_upload_policy_allows_tmp_paths(self, tmp_path, monkeypatch):
+        """The default policy must not disturb ordinary /tmp uploads."""
+        config = _make_minimal_config(
+            allowed_commands={
+                "default": [
+                    {"targets": ["*"], "commands": ["hostname", "tee"]},
+                ],
+                "api_keys": [],
+                "networks": [],
+            },
+        )
+        mgr = _make_config_manager(tmp_path, config)
+        ft = _make_file_transfer_from_config(mgr)
+        ssh_cm = MagicMock()
+        fn, _file_logger, _stdlib_logger, _auth_spy, _sudo_spy = _wire_tool(
+            tmp_path, config, monkeypatch, "ssh_upload_file",
+            ssh_client_manager=ssh_cm, file_transfer=ft,
+        )
+        mock_sftp = MagicMock()
+        mock_sftp.normalize.side_effect = lambda p: p
+        mock_ssh_client = MagicMock()
+        mock_ssh_client.open_sftp.return_value = mock_sftp
+        ssh_cm.connect.return_value.__enter__ = MagicMock(return_value=mock_ssh_client)
+
+        result = fn(
+            server_name="testserver",
+            remote_path="/tmp/file.txt",
+            content="aGVsbG8=",
+        )
+        assert result.startswith("OK: Uploaded"), result
+        mock_sftp.file.assert_called_once_with("/tmp/file.txt", "wb")
 
 
 # ---------------------------------------------------------------------------
