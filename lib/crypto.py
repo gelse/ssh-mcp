@@ -1,8 +1,7 @@
 """Cryptographic utilities for API key hashing and verification.
 
-Provides PBKDF2-HMAC-SHA256 based key hashing with per-key random salts,
-timing-safe comparison via :func:`secrets.compare_digest`, and backward
-compatibility with legacy SHA-256 hashed keys.
+Provides PBKDF2-HMAC-SHA256 based key hashing with per-key random salts
+and timing-safe comparison via :func:`secrets.compare_digest`.
 """
 
 from __future__ import annotations
@@ -57,24 +56,22 @@ def generate_api_key() -> str:
 
 
 def verify_api_key(key: str, stored_hash: str) -> bool:
-    """Verify an API key against a stored hash string.
+    """Verify an API key against a stored PBKDF2 hash string.
 
-    Supports two formats:
-
-    * **PBKDF2** (new): ``pbkdf2:sha256:100000$<salt_hex>$<hash_hex>``
-    * **SHA-256** (legacy): ``sha256:<64_hex_chars>``
+    Only the PBKDF2 format (``pbkdf2:sha256:100000$<salt_hex>$<hash_hex>``)
+    is recognized. Any other stored value — including a legacy ``sha256:``
+    hash — returns ``False``.
 
     Comparison is performed with :func:`secrets.compare_digest` to
     resist timing attacks.
 
     Args:
         key: The plaintext API key to verify.
-        stored_hash: A hash string in one of the supported formats.
+        stored_hash: The stored hash string, expected in PBKDF2 format.
 
     Returns:
         ``True`` if *key* matches *stored_hash*, ``False`` otherwise.
     """
-    # New PBKDF2 format
     if stored_hash.startswith(_PBKDF2_PREFIX):
         rest = stored_hash[len(_PBKDF2_PREFIX):]
         try:
@@ -93,11 +90,5 @@ def verify_api_key(key: str, stored_hash: str) -> bool:
             PBKDF2_ITERATIONS,
         )
         return secrets.compare_digest(computed_hash, expected_hash)
-
-    # Legacy SHA-256 format
-    if stored_hash.startswith("sha256:"):
-        expected = stored_hash[len("sha256:"):]
-        computed = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        return secrets.compare_digest(computed.encode(), expected.encode())
 
     return False

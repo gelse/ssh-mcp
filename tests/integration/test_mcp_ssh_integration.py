@@ -37,6 +37,8 @@ from docker.errors import NotFound, APIError as DockerError  # noqa: E402
 paramiko = pytest.importorskip("paramiko")
 from paramiko import RSAKey as _ParamikoRSAKey  # noqa: E402
 
+from lib.crypto import hash_api_key  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -627,7 +629,7 @@ def setup_config_with_api_keys(
     config["allowed_commands"]["default"] = [
         {"targets": ["*"], "commands": default_commands or ["ls", "hostname"]}
     ]
-    key_hash = "sha256:" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    key_hash = hash_api_key(api_key)
     config["allowed_commands"]["api_keys"] = [
         {
             "name": "integration-test-key",

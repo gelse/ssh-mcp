@@ -755,8 +755,8 @@ class AuthorizationManager:
     def _match_api_key(self, api_key: str | None) -> dict | None:
         """Verify *api_key* against stored hashes and return matching entry.
 
-        Uses :func:`~lib.crypto.verify_api_key` which supports both the
-        legacy ``sha256:`` format and the newer PBKDF2 format.
+        Uses :func:`~lib.crypto.verify_api_key`, which accepts only the
+        PBKDF2 hash format.
 
         Returns the entry dict (``name``, ``key_hash``, ``rules``) or
         ``None`` if *api_key* is falsy or does not match any entry.

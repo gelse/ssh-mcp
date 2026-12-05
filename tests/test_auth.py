@@ -42,6 +42,17 @@ def _write_config(tmpdir: str, config_dict: dict) -> str:
     return str(conf_path)
 
 
+def _pbkdf2_hash(key: str) -> str:
+    """Deterministic PBKDF2 hash of *key* for config fixtures (fixed salt).
+
+    Mirrors the production format produced by ``hash_api_key()`` so the
+    fixtures pass config validation while staying stable across runs.
+    """
+    salt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    digest = hashlib.pbkdf2_hmac("sha256", key.encode("utf-8"), salt, 100_000)
+    return f"pbkdf2:sha256:100000${salt.hex()}${digest.hex()}"
+
+
 def _minimal_auth_config(**overrides) -> dict:
     """Return a minimal valid config dict suitable for authorization tests.
 
@@ -67,10 +78,7 @@ def _minimal_auth_config(**overrides) -> dict:
             "api_keys": [
                 {
                     "name": "monitoring-service",
-                    "key_hash": (
-                        "sha256:9f86d081884c7d659a2feaa0c55ad015"
-                        "a3bf4f1b2b0b822cd15d6c15b0f00a08"
-                    ),
+                    "key_hash": _pbkdf2_hash("test"),
                     "rules": [
                         {
                             "targets": ["knubbel", "home"],
@@ -84,10 +92,7 @@ def _minimal_auth_config(**overrides) -> dict:
                 },
                 {
                     "name": "full-admin",
-                    "key_hash": (
-                        "sha256:2c26b46b68ffc68ff99b453c1d304134"
-                        "13422d706483bfa0f98a5e886266e7ae"
-                    ),
+                    "key_hash": _pbkdf2_hash("foo"),
                     "rules": [
                         {"targets": ["*"], "commands": ["*"]}
                     ],
@@ -1154,19 +1159,12 @@ class TestApiKeyHashing:
         assert verify_api_key("same-key", h1) is True
         assert verify_api_key("same-key", h2) is True
 
-    def test_backward_compat_sha256_format(self):
-        """Legacy sha256: format keys must still verify."""
-        # sha256:9f86d... = SHA-256("test")  — matches the test config
+    def test_legacy_sha256_format_rejected(self):
+        """Legacy sha256: format hashes no longer verify."""
         legacy_hash = (
             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         )
-        assert verify_api_key("test", legacy_hash) is True
-
-    def test_backward_compat_sha256_wrong_key(self):
-        """Wrong key against legacy sha256: should fail."""
-        legacy_hash = (
-            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-        )
+        assert verify_api_key("test", legacy_hash) is False
         assert verify_api_key("wrong", legacy_hash) is False
 
     def test_unknown_format_returns_false(self):

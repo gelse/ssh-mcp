@@ -115,9 +115,11 @@ with 100,000 iterations and a 16-byte random per-key salt. The stored format is:
 pbkdf2:sha256:100000$<salt_hex>$<hash_hex>
 ```
 
-Legacy SHA-256 hashes (prefixed `sha256:`) are still accepted during
-verification for backward compatibility, but **new keys are always stored in
-the PBKDF2 format**.
+Legacy SHA-256 hashes (prefixed `sha256:`) are **no longer accepted**:
+`verify_api_key()` recognizes only the PBKDF2 format, and the config
+validator rejects a `sha256:` `key_hash` at load time. A stored hash
+cannot be upgraded without the plaintext key, so a config that still
+contains one must re-issue those API keys with `hash_api_key()`.
 
 ### Timing Safety
 
@@ -130,7 +132,9 @@ response time.
 - Generate API keys with at least 128 bits of entropy (e.g. `openssl rand -hex 32`).
 - Store only hashes in `config.json` — never plaintext keys.
 - Rotate keys regularly, especially if a key may have been exposed.
-- Remove legacy `sha256:` hashes and re-hash them with PBKDF2.
+- Re-issue any API key whose config still holds a `sha256:` hash — such
+  configs no longer load, and the hash cannot be upgraded without the
+  plaintext key.
 
 ### Format Validation
 

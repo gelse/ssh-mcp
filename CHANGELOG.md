@@ -47,6 +47,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Legacy `sha256:` API-key hashes are no longer accepted (**breaking**,
+  code-scanning alert `py/weak-sensitive-data-hashing` at
+  `lib/crypto.py`): `verify_api_key()` recognizes only the PBKDF2 format,
+  and the config validator rejects a `sha256:` `key_hash` at load time.
+  A hash cannot be upgraded without the plaintext key, so configs still
+  containing one must re-issue those keys with `hash_api_key()` (or the
+  Config API dashboard).
 - Block-pattern match timeouts now fail **closed** (CODE-005 follow-up):
   `safe_regex_search()` raises `RegexTimeoutError` instead of returning
   "no match", and the auth chain denies the command, so a shared match pool

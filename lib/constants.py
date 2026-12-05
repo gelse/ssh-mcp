@@ -96,14 +96,6 @@ Group/world read or write bits on the secrets file trigger a
 # Auth / Crypto Constants
 # =============================================================================
 
-API_KEY_HASH_PREFIX: str = "sha256:"
-"""Prefix prepended to hex-encoded SHA-256 API-key hashes.
-
-.. deprecated::
-    Newly hashed keys use the PBKDF2 format instead.
-    This prefix remains for backward-compatibility verification only.
-"""
-
 PBKDF2_ALGO: str = "pbkdf2"
 """Algorithm identifier used in the PBKDF2 hash format prefix."""
 
