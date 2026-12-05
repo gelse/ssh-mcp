@@ -1190,10 +1190,7 @@ class ConfigManager:
                 field="allowed_commands.api_keys",
             )
         api_keys = []
-        KEY_HASH_RE = re.compile(
-            r"^(?:sha256:[a-f0-9]{64}"
-            r"|pbkdf2:sha256:\d+\$[a-f0-9]+\$[a-f0-9]{64})$"
-        )
+        KEY_HASH_RE = re.compile(r"^pbkdf2:sha256:\d+\$[a-f0-9]+\$[a-f0-9]{64}$")
         # Map API key name -> first occurrence index for duplicate detection.
         seen_api_key_names: dict[str, int] = {}
         for idx, entry in enumerate(api_keys_raw):
@@ -1218,7 +1215,7 @@ class ConfigManager:
             if not isinstance(key_hash, str) or not KEY_HASH_RE.match(key_hash):
                 raise ConfigValidationError(
                     "api_keys entry 'key_hash' must match pattern "
-                    "'sha256:<64 hex chars>' or 'pbkdf2:sha256:<iter>$<salt>$<64 hex chars>'",
+                    "'pbkdf2:sha256:<iter>$<salt>$<64 hex chars>'",
                     field=f"api_keys[{idx}].key_hash",
                 )
             rules_raw = entry.get("rules")

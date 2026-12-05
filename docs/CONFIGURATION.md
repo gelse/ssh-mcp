@@ -156,7 +156,7 @@ the response `notes` and as a `# note:` comment in the file. See
 | Field | Entry | Description |
 |-------|-------|-------------|
 | `name` | both | Unique name, shown in authorization results (`api_key:<name>`, `network:<name>`) |
-| `key_hash` | `api_keys` | PBKDF2 (`pbkdf2:sha256:<iter>$<salt>$<hash>`) or legacy SHA-256 hash of the key; never the raw key |
+| `key_hash` | `api_keys` | PBKDF2 hash of the key (`pbkdf2:sha256:<iter>$<salt>$<hash>`); never the raw key. Legacy `sha256:` hashes are rejected at load time |
 | `range` | `networks` | IPv4 or IPv6 CIDR; overlapping ranges are rejected at load time |
 | `rules` | both | Non-empty list of rules |
 

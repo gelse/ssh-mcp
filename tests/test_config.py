@@ -350,7 +350,7 @@ class TestValidationFailures:
         cfg["allowed_commands"]["api_keys"] = [
             {
                 "name": "testkey",
-                "key_hash": "sha256:" + "a" * 64,
+                "key_hash": "pbkdf2:sha256:100000$" + "a" * 32 + "$" + "a" * 64,
                 "rules": [],
             }
         ]
@@ -1559,7 +1559,7 @@ class TestDuplicateAndOverlapValidation:
         """Return a valid api_keys entry with the given *name* and hash seed."""
         return {
             "name": name,
-            "key_hash": "sha256:" + seed * 64,
+            "key_hash": f"pbkdf2:sha256:100000${seed * 32}${seed * 64}",
             "rules": [{"targets": ["*"], "commands": ["hostname"]}],
         }
 
@@ -2408,7 +2408,7 @@ class TestSudoAllowedRuleValidation:
         cfg["allowed_commands"]["api_keys"] = [
             {
                 "name": "svc",
-                "key_hash": "sha256:" + "a" * 64,
+                "key_hash": "pbkdf2:sha256:100000$" + "a" * 32 + "$" + "a" * 64,
                 "rules": [
                     {
                         "targets": ["*"],

@@ -23,7 +23,6 @@ from lib.log_target_jsonfile import JsonFileLogger
 from lib.log_manager import LoggingManager
 from lib.constants import (
     ACTIVE_LOG_FILENAME,
-    API_KEY_HASH_PREFIX,
     APP_NAME,
     APP_VERSION,
     SERVER_BIND_HOST,
@@ -261,7 +260,6 @@ __all__ = [
     "RESTRICTED_FILE_MODE",
     "SECRETS_FILE_MODE",
     "SETTING_KEY_TYPES",
-    "API_KEY_HASH_PREFIX",
     "PBKDF2_ALGO",
     "PBKDF2_HASH_FUNC",
     "PBKDF2_ITERATIONS",
