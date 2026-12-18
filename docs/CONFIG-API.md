@@ -34,7 +34,12 @@ the `/api` prefix.
 
 When enabled, open `http://localhost:9080/api/ui/` in your browser to
 access the web dashboard (Tailwind CSS SPA). The API's own interactive docs
-are at `/api/docs`. The dashboard provides:
+are at `/api/docs`. Dashboard responses carry a `Content-Security-Policy`
+header restricting scripts to same-origin plus a SHA-256 hash of the SPA's
+inline application script, styles to same-origin/inline (the Tailwind
+runtime injects its stylesheet), and images to same-origin/`data:` URIs.
+
+The dashboard provides:
 
 - SSH target management (add, edit, delete, connectivity test, sudoers
   file generation)

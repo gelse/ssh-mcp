@@ -2271,6 +2271,23 @@ class TestConfigApiEnabled:
             # JSON Schema must have a "type" or "$schema" key
             assert "type" in body or "$schema" in body
 
+    def test_config_api_ui_csp_header(self, config_api_url: str):
+        """The dashboard SPA is served with a Content-Security-Policy header.
+
+        The header restricts scripts to same-origin plus a hash of the SPA's
+        inline application script, so inline script execution is not broadly
+        allowed.
+        """
+        req = urllib.request.Request(f"{config_api_url}/api/ui/")
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            assert resp.status == 200
+            csp = resp.headers.get("Content-Security-Policy", "")
+            assert "default-src 'self'" in csp
+            script_src = csp.split("script-src", 1)[1].split(";", 1)[0]
+            assert "'self'" in script_src
+            assert "'sha256-" in script_src
+            assert "'unsafe-inline'" not in script_src
+
 
 class TestConfigApiSudoers:
     """Tests for ``GET /api/config/ssh_targets/{name}/sudoers``."""

@@ -7,16 +7,87 @@ everything is initialized inside create_app().
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 
 from config_api.auth import load_token
 from config_api.config_service import ConfigService
 from config_api.routes import auth_router, init_config_service, router
+
+
+# ---------------------------------------------------------------------------
+# Dashboard static files with Content Security Policy
+# ---------------------------------------------------------------------------
+
+_INLINE_SCRIPT_RE = re.compile(
+    r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _build_spa_csp(ui_dir: Path) -> str:
+    """Build the Content-Security-Policy header for the dashboard SPA.
+
+    The SPA keeps its application code in one inline ``<script>`` block.
+    The policy allows that exact block by hash, plus same-origin scripts
+    (the self-hosted Tailwind bundle), while rejecting injected inline
+    scripts and event handlers.  Inline styles remain permitted because
+    Tailwind injects its generated stylesheet at runtime.
+
+    Args:
+        ui_dir: Directory holding the SPA static files.
+
+    Returns:
+        The Content-Security-Policy header value.
+    """
+    script_hashes: list[str] = []
+    try:
+        html = (ui_dir / "index.html").read_bytes().decode("utf-8")
+    except OSError:
+        html = ""
+    for script in _INLINE_SCRIPT_RE.findall(html):
+        digest = hashlib.sha256(script.encode("utf-8")).digest()
+        script_hashes.append(
+            f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
+        )
+    script_src = " ".join(["'self'", *script_hashes])
+    return (
+        "default-src 'self'; "
+        f"script-src {script_src}; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:"
+    )
+
+
+class _SPAStaticFiles(StaticFiles):
+    """StaticFiles mount that attaches the SPA CSP header to responses."""
+
+    def __init__(self, *args: Any, csp: str, **kwargs: Any) -> None:
+        """Initialize the static files mount.
+
+        Args:
+            *args: Positional arguments forwarded to ``StaticFiles``.
+            csp: Content-Security-Policy header value.
+            **kwargs: Keyword arguments forwarded to ``StaticFiles``.
+        """
+        super().__init__(*args, **kwargs)
+        self._csp = csp
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        """Serve a static file with the configured CSP header."""
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Content-Security-Policy", self._csp)
+        return response
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +203,15 @@ def create_app(
     # Mount SPA static files — must be AFTER router so API routes take priority
     _ui_dir = Path(__file__).resolve().parent / "ui"
     if _ui_dir.is_dir():
-        app.mount("/ui", StaticFiles(directory=str(_ui_dir), html=True), name="ui")
+        app.mount(
+            "/ui",
+            _SPAStaticFiles(
+                directory=str(_ui_dir),
+                html=True,
+                csp=_build_spa_csp(_ui_dir),
+            ),
+            name="ui",
+        )
 
     logger.debug("create_app exit: app created with routes mounted")
     return app

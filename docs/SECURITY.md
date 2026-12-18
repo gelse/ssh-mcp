@@ -860,6 +860,24 @@ uses a **cookie-based session system** for browser authentication instead of
 storing raw tokens in `sessionStorage`. This section documents the threat model,
 session architecture, and operational constraints.
 
+### Dashboard Content Security Policy
+
+Every `/api/ui/` response carries a `Content-Security-Policy` header:
+
+- `default-src 'self'` — same-origin only by default.
+- `script-src 'self' 'sha256-…'` — same-origin scripts (the self-hosted
+  Tailwind bundle) plus a SHA-256 hash of the SPA's one inline application
+  script. The hash is computed from `index.html` at app startup, so the
+  single-file SPA keeps working while injected inline scripts and event
+  handlers are rejected.
+- `style-src 'self' 'unsafe-inline'` — required because the Tailwind runtime
+  injects its generated stylesheet.
+- `img-src 'self' data:`.
+
+The header is attached only by the `/ui` static mount; the REST API and
+`/api/docs` are unaffected. Changing the SPA's inline script updates the hash
+on the next app start (no code change needed).
+
 ### Threat Model
 
 Prior to this change, the SPA stored the API token in `sessionStorage`, which

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -192,6 +195,59 @@ class TestCreateApp:
         client = TestClient(app)
         resp = client.get("/config")
         assert resp.status_code == 401
+
+    def test_ui_response_sets_csp_header(self, tmp_path: Path) -> None:
+        """SPA responses carry a restrictive Content-Security-Policy."""
+        _write_config(tmp_path, _minimal_config())
+        app = create_app(config_dir=str(tmp_path))
+        client = TestClient(app)
+        resp = client.get("/ui/")
+        assert resp.status_code == 200
+        csp = resp.headers["content-security-policy"]
+        assert "default-src 'self'" in csp
+        script_src = csp.split("script-src", 1)[1].split(";", 1)[0]
+        assert "'self'" in script_src
+        assert "'unsafe-inline'" not in script_src
+        assert "'unsafe-eval'" not in script_src
+        assert "style-src 'self' 'unsafe-inline'" in csp
+        assert "img-src 'self' data:" in csp
+
+    def test_ui_csp_hashes_inline_app_script(self, tmp_path: Path) -> None:
+        """The CSP script hash matches the SPA's inline application script."""
+        _write_config(tmp_path, _minimal_config())
+        app = create_app(config_dir=str(tmp_path))
+        client = TestClient(app)
+        resp = client.get("/ui/")
+        assert resp.status_code == 200
+        scripts = re.findall(
+            r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>",
+            resp.text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        assert len(scripts) == 1
+        digest = hashlib.sha256(scripts[0].encode("utf-8")).digest()
+        expected = base64.b64encode(digest).decode("ascii")
+        csp = resp.headers["content-security-policy"]
+        assert f"'sha256-{expected}'" in csp
+
+    def test_ui_csp_applies_to_static_assets(self, tmp_path: Path) -> None:
+        """Static SPA assets also receive the CSP header."""
+        _write_config(tmp_path, _minimal_config())
+        app = create_app(config_dir=str(tmp_path))
+        client = TestClient(app)
+        resp = client.get("/ui/tailwindcss.js")
+        assert resp.status_code == 200
+        assert "content-security-policy" in resp.headers
+
+    def test_csp_header_not_added_to_non_ui_responses(
+        self, tmp_path: Path
+    ) -> None:
+        """API and docs responses are outside the SPA CSP scope."""
+        _write_config(tmp_path, _minimal_config())
+        app = create_app(config_dir=str(tmp_path))
+        client = TestClient(app)
+        assert "content-security-policy" not in client.get("/health").headers
+        assert "content-security-policy" not in client.get("/docs").headers
 
 
 # ---------------------------------------------------------------------------
