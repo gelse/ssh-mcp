@@ -1143,7 +1143,7 @@ async def get_config_section(
             content=ErrorResponse(
                 error_type="ValueError",
                 message=(
-                    f"Invalid section '{section}'. "
+                    "Invalid section. "
                     f"Valid sections: {', '.join(sorted(svc.VALID_SECTIONS))}"
                 ),
             ).model_dump(),
@@ -1153,7 +1153,7 @@ async def get_config_section(
             status_code=status.HTTP_404_NOT_FOUND,
             content=ErrorResponse(
                 error_type="KeyError",
-                message=f"Section '{section}' not found in config",
+                message="Section not found in config",
             ).model_dump(),
         )
     except FileNotFoundError:
@@ -1210,7 +1210,7 @@ async def put_config_section(
             content=ErrorResponse(
                 error_type="ValueError",
                 message=(
-                    f"Invalid section '{section}'. "
+                    "Invalid section. "
                     f"Valid sections: {', '.join(sorted(svc.VALID_SECTIONS))}"
                 ),
             ).model_dump(),
