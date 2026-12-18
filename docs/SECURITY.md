@@ -782,6 +782,11 @@ Config validation messages returned to API clients are sanitized: a
 CIDRs, or echoed identifiers. Operators get the full path/field via the
 structured `field=` attribute; the prose is safe to surface to clients.
 
+MCP transport failures in the Config API are also sanitized: when the
+standalone MCP client cannot reach the MCP server, the client receives only
+`MCP server unreachable`, while the underlying details (URL, HTTP status,
+exception text) are logged server-side.
+
 ### File Permissions
 
 - `ssh-mcp-config.json` should be readable only by the `mcpssh` user
