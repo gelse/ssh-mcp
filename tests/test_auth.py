@@ -771,6 +771,115 @@ class TestCheckCommandNetwork:
 
 
 # ---------------------------------------------------------------------------
+# TestNetworkDenialDiagnostics
+# ---------------------------------------------------------------------------
+
+
+class TestNetworkDenialDiagnostics:
+    """Denials distinguish a network CIDR mismatch from a plain deny.
+
+    Covers issue #81: a configured network rule that cannot match the
+    observed source must be distinguishable from "no rule matched", and
+    the observed source must be visible to the operator.
+    """
+
+    def test_deny_reason_reports_unmatched_source_and_ranges(self, tmp_path):
+        am = _make_auth_manager(tmp_path)
+        result = am.check_command(
+            "curl http://example.com", "knubbel", source_ip="192.168.1.1"
+        )
+        assert result.allowed is False
+        assert result.matched_via == "denied"
+        assert result.denial_code == "network_no_match"
+        assert "no network rule matched observed source 192.168.1.1" in result.reason
+        assert "homelab-internal=10.42.43.0/24" in result.reason
+        assert "guest-wifi=10.42.99.0/24" in result.reason
+
+    def test_deny_reason_reports_network_matched_but_no_rule(self, tmp_path):
+        """Source matches guest-wifi, which has no rule for target knubbel."""
+        am = _make_auth_manager(tmp_path)
+        result = am.check_command(
+            "curl http://example.com", "knubbel", source_ip="10.42.99.50"
+        )
+        assert result.allowed is False
+        assert result.denial_code == "network_no_rule"
+        assert "network rule 'guest-wifi' (10.42.99.0/24)" in result.reason
+        assert "matched observed source 10.42.99.50" in result.reason
+        assert "allows no matching command" in result.reason
+
+    def test_deny_reason_without_network_rules_is_unchanged(self, tmp_path):
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["networks"] = []
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command(
+            "curl http://example.com", "knubbel", source_ip="192.168.1.1"
+        )
+        assert result.allowed is False
+        assert result.denial_code == "not_allowed"
+        assert result.reason == "denied: not in any allow list for target knubbel"
+
+    def test_deny_reason_without_source_ip(self, tmp_path):
+        am = _make_auth_manager(tmp_path)
+        result = am.check_command("curl http://example.com", "knubbel", source_ip=None)
+        assert result.allowed is False
+        assert result.denial_code == "network_no_match"
+        assert "no source IP" in result.reason
+
+    def test_warns_once_per_observed_source(self, tmp_path, caplog):
+        am = _make_auth_manager(tmp_path)
+        with caplog.at_level("WARNING", logger="lib.auth"):
+            am.check_command("curl http://example.com", "knubbel", source_ip="192.168.1.1")
+            am.check_command("curl http://example.com", "knubbel", source_ip="192.168.1.1")
+        message = "No network rule matched observed source 192.168.1.1"
+        assert caplog.text.count(message) == 1
+        assert "bridge/gateway" in caplog.text
+        assert "trusted_proxies" in caplog.text
+        assert "10.42.43.0/24" in caplog.text
+
+    def test_warns_again_for_a_different_source(self, tmp_path, caplog):
+        am = _make_auth_manager(tmp_path)
+        with caplog.at_level("WARNING", logger="lib.auth"):
+            am.check_command("curl http://example.com", "knubbel", source_ip="192.168.1.1")
+            am.check_command("curl http://example.com", "knubbel", source_ip="192.168.1.2")
+        assert "observed source 192.168.1.1" in caplog.text
+        assert "observed source 192.168.1.2" in caplog.text
+
+    def test_no_warning_without_network_rules(self, tmp_path, caplog):
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["networks"] = []
+        am = _make_auth_manager(tmp_path, cfg)
+        with caplog.at_level("WARNING", logger="lib.auth"):
+            am.check_command("curl http://example.com", "knubbel", source_ip="192.168.1.1")
+        assert "No network rule matched" not in caplog.text
+
+    def test_list_allowed_commands_warns_for_unmatched_source(self, tmp_path, caplog):
+        am = _make_auth_manager(tmp_path)
+        with caplog.at_level("WARNING", logger="lib.auth"):
+            commands = am.list_allowed_commands("knubbel", source_ip="192.168.1.1")
+        assert commands == sorted(["df", "free", "grep", "hostname", "uptime"])
+        assert "No network rule matched observed source 192.168.1.1" in caplog.text
+
+    def test_other_denial_codes(self, tmp_path):
+        am = _make_auth_manager(tmp_path)
+        unknown = am.check_command("hostname", "nope")
+        assert unknown.denial_code == "unknown_target"
+        blocked = am.check_command("rm -rf /", "knubbel")
+        assert blocked.denial_code == "blocked"
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["default"] = [
+            {
+                "targets": ["*"],
+                "commands": ["systemctl"],
+                "sudo_allowed": [],
+            }
+        ]
+        am_sudo = _make_auth_manager(tmp_path, cfg)
+        sudo_denied = am_sudo.check_command("systemctl status", "knubbel", sudo=True)
+        assert sudo_denied.allowed is False
+        assert sudo_denied.denial_code == "sudo_denied"
+
+
+# ---------------------------------------------------------------------------
 # TestNetworkHostBitsWarning
 # ---------------------------------------------------------------------------
 

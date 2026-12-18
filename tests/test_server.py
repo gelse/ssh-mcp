@@ -1407,6 +1407,50 @@ class TestSudoAllowedPerRule:
 # ---------------------------------------------------------------------------
 
 
+class TestNetworkRuleDenialDiagnostics:
+    """Issue #81: auth.deny logs explain a network-rule source mismatch."""
+
+    def test_deny_log_reports_observed_source_and_network_miss(
+        self, tmp_path, monkeypatch
+    ):
+        config = _make_key_target_config(
+            tmp_path,
+            [{"targets": ["*"], "commands": ["hostname"]}],
+        )
+        config["allowed_commands"]["networks"] = [
+            {
+                "name": "lan",
+                "range": "192.168.1.0/24",
+                "rules": [{"targets": ["*"], "commands": ["*"]}],
+            }
+        ]
+        ssh_cm, client = _make_mock_ssh_client_manager()
+        fn, file_logger, _stdlib_logger, _auth_spy, _sudo_spy = _wire_tool(
+            tmp_path, config, monkeypatch, "ssh_execute_command",
+            ssh_client_manager=ssh_cm,
+        )
+        monkeypatch.setattr(server, "get_client_ip", lambda: "172.18.0.1")
+
+        result = fn(server_name="testserver", command="libinput list-devices")
+
+        payload = json.loads(result)
+        assert payload["error"] is True
+        # Client-facing error stays generic by design; the operator gets the
+        # decision detail in the auth.deny log entry.
+        assert payload["message"] == "Command not authorized"
+        deny_entries = [
+            call.args[0]
+            for call in file_logger.log.call_args_list
+            if call.args and call.args[0].get("event") == "auth.deny"
+        ]
+        assert len(deny_entries) == 1
+        entry = deny_entries[0]
+        assert entry["source_ip"] == "172.18.0.1"
+        assert "no network rule matched observed source 172.18.0.1" in entry["reason"]
+        assert "lan=192.168.1.0/24" in entry["reason"]
+        client.exec_command.assert_not_called()
+
+
 def test_sudo_validation_before_auth():
     """When sudo=True with 'sudo whoami', validation rejects before auth runs."""
     command = "sudo whoami"

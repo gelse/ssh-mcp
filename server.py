@@ -1142,7 +1142,9 @@ def _register_tools(
             REQUESTS_TOTAL.labels(
                 tool="ssh_execute_command", status="denied"
             ).inc()
-            AUTH_DENIALS_TOTAL.labels(reason=auth_result.reason).inc()
+            AUTH_DENIALS_TOTAL.labels(
+                reason=auth_result.denial_code or auth_result.matched_via
+            ).inc()
             file_logger.log(log_entry)
             return json.dumps(
                 _format_error(
@@ -1440,7 +1442,9 @@ def _register_tools(
             REQUESTS_TOTAL.labels(
                 tool="ssh_download_file", status="denied"
             ).inc()
-            AUTH_DENIALS_TOTAL.labels(reason=auth_result.reason).inc()
+            AUTH_DENIALS_TOTAL.labels(
+                reason=auth_result.denial_code or auth_result.matched_via
+            ).inc()
             file_logger.log(log_entry)
             return json.dumps(
                 _format_error(
@@ -1604,7 +1608,9 @@ def _register_tools(
             REQUESTS_TOTAL.labels(
                 tool="ssh_upload_file", status="denied"
             ).inc()
-            AUTH_DENIALS_TOTAL.labels(reason=auth_result.reason).inc()
+            AUTH_DENIALS_TOTAL.labels(
+                reason=auth_result.denial_code or auth_result.matched_via
+            ).inc()
             file_logger.log(log_entry)
             return json.dumps(
                 _format_error(

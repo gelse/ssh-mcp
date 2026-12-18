@@ -291,8 +291,12 @@ restart.
 ### Why was my command denied?
 
 Commands are evaluated through a 9-layer authorization chain.
-The `matched_via` field in logs shows which layer denied.
-See [Security Model](docs/SECURITY.md) for the full chain.
+The `auth.deny` log entry records `source_ip`, `matched_via` and a detailed
+`reason` — and when a `networks` rule exists but no range matched the observed
+source, the reason says so and names the configured ranges. The server also
+logs a one-time WARNING for that source. If you run in Docker with published
+ports, the observed source is the bridge gateway, not your LAN address; see
+[Network rules in Docker deployments](docs/SECURITY.md#network-rules-in-docker-deployments) for the correct ways to bind ranges.
 
 ### How does rate limiting work?
 

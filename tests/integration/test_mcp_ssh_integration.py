@@ -1685,7 +1685,7 @@ class TestAuthorizationFlows:
         assert len(allowed_text.strip()) > 0
 
     def test_command_allowed_by_network(
-        self, mcp_url: str, switch_config, test_network
+        self, mcp_url: str, switch_config, test_network, mcp_container
     ):
         """A command only allowed from a matching network is denied otherwise."""
         config = _make_valid_config(TEST_SSH_SERVERS)
@@ -1729,6 +1729,13 @@ class TestAuthorizationFlows:
         content = result.get("content", [])
         denied_text = "".join(item.get("text", "") for item in content)
         assert "not authorized" in denied_text.lower()
+        # The client-facing error stays generic: no range or source details.
+        assert "192.168.5.5" not in denied_text
+        assert "10.0.0.0/8" not in denied_text
+        # Operator diagnostics name the observed source and configured ranges.
+        logs = mcp_container.logs().decode("utf-8", errors="replace")
+        assert "no network rule matched observed source 192.168.5.5" in logs
+        assert "internal-10=10.0.0.0/8" in logs
 
         # From a matching IP: allowed
         result = _mcp_request(

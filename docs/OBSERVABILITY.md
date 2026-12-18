@@ -47,7 +47,7 @@ are included for cross-origin scraping.
 | `mcpssh_requests_total` | Counter | `tool`, `status` | Total MCP tool requests |
 | `mcpssh_ssh_connections_total` | Counter | `target` | Successful SSH connections |
 | `mcpssh_ssh_connection_duration_seconds` | Histogram | `target` | SSH establishment latency |
-| `mcpssh_auth_denials_total` | Counter | `reason` | Authorization denials |
+| `mcpssh_auth_denials_total` | Counter | `reason` | Authorization denials, labelled with a bounded denial code (`not_allowed`, `unknown_target`, `blocked`, `sudo_denied`, `network_no_match`, `network_no_rule`) |
 | `mcpssh_command_duration_seconds` | Histogram | `target` | Remote command execution time |
 | `mcpssh_pool_active_connections` | Gauge | `target` | Active pool connections per target |
 | `mcpssh_pool_idle_connections` | Gauge | `target` | Idle pool connections per target |

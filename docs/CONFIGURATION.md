@@ -157,7 +157,7 @@ the response `notes` and as a `# note:` comment in the file. See
 |-------|-------|-------------|
 | `name` | both | Unique name, shown in authorization results (`api_key:<name>`, `network:<name>`) |
 | `key_hash` | `api_keys` | PBKDF2 hash of the key (`pbkdf2:sha256:<iter>$<salt>$<hash>`); never the raw key. Legacy `sha256:` hashes are rejected at load time |
-| `range` | `networks` | IPv4 or IPv6 CIDR; overlapping ranges are rejected at load time |
+| `range` | `networks` | IPv4 or IPv6 CIDR matched against the observed client source IP; overlapping ranges are rejected at load time. See [Network rules in Docker deployments](SECURITY.md#network-rules-in-docker-deployments) for the address Docker exposes as the source |
 | `rules` | both | Non-empty list of rules |
 
 ---
@@ -238,6 +238,8 @@ they are validated and normalized (IPv4-mapped IPv6 collapsed) at config
 load. The header is
 ignored entirely — even from a trusted peer — when the list is empty (the
 default), so the direct peer IP is always used until proxies are configured.
+In Docker with published ports the direct peer is the bridge gateway, not the
+LAN client; see [Network rules in Docker deployments](SECURITY.md#network-rules-in-docker-deployments).
 
 When honored, the client IP is selected as the **rightmost hop that is not
 in `trusted_proxies`** (hops that are themselves trusted intermediary
