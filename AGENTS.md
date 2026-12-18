@@ -446,7 +446,8 @@ Work through the [File-Touch Checklist](#file-touch-checklist). Reference handle
   gets from `requirements.txt`, pinned separately for standalone use)
 - **Regenerate:** `pip-compile --generate-hashes --no-reuse-hashes requirements.in` inside `python:3.13-alpine`, so the
   musllinux hashes match the runtime wheels. Never hand-edit a `*.txt`.
-- **No `pyproject.toml`** — raw pip + requirements files.
+- **`pyproject.toml`** carries the project version only — dependencies stay raw pip + requirements files; nothing is
+  installed from `pyproject.toml`.
 - **SBOM / audit:** `cyclonedx-py` in the Docker `sbom` stage; `pip-audit` via `requirements-build.txt`.
 - **Renovate:** [`renovate.json`](renovate.json) — dependency dashboard plus Docker digest pinning.
 

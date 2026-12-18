@@ -68,8 +68,8 @@ the full conventions table.
 Dependencies are hash-locked via `pip-compile --generate-hashes
 --no-reuse-hashes` run inside `python:3.13-alpine` so that hashes
 match the runtime wheels. Never hand-edit `requirements*.txt`.
-There is no `pyproject.toml`; the project uses raw pip + requirements
-files.
+`pyproject.toml` carries the project version only; dependencies stay raw
+pip + requirements files, and nothing is installed from it.
 
 ## Git Workflow
 
