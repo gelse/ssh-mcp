@@ -16,6 +16,7 @@ import ipaddress
 import logging
 import os
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -35,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 # Defense-in-depth: redirection targets into protected pseudofilesystem paths.
 _PROTECTED_REDIRECT_TARGET_RE = re.compile(PROTECTED_REDIRECT_TARGET_RE)
+
+# Upper bound on distinct observed sources remembered for the one-time
+# non-matching-network-rule WARNING (keeps memory bounded).
+_MAX_WARNED_NETWORK_SOURCES = 1024
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +64,13 @@ class AuthResult:
     # matched command entry in sudo_allowed (matched_via gains a " (sudo)"
     # suffix).
     sudo_denied: bool = False
+    # Bounded, low-cardinality denial category suitable for metric labels.
+    # None on allowed results.  Values: "unknown_target", "blocked",
+    # "sudo_denied", "network_no_match" (network rules configured but none
+    # matched the observed source), "network_no_rule" (a network rule
+    # matched the observed source but has no allow entry for this target and
+    # command), "not_allowed" (no rule matched; no network rules configured).
+    denial_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -373,6 +385,10 @@ class AuthorizationManager:
             self._config_manager.data
         )
         self._config_manager.on_config_change(self.refresh)
+        # Observed sources already explained in a WARNING (bounded set) so a
+        # non-matching network rule is reported once per source, not per call.
+        self._warned_network_sources: set[str] = set()
+        self._network_warn_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -411,7 +427,14 @@ class AuthorizationManager:
         # 1. Validate target exists
         if target not in self._config_manager.data.get("ssh_targets", {}):
             logger.debug("Unknown target '%s' — denying", target)
-            return AuthResult(False, f"Unknown target '{target}'", "denied", target, None)
+            return AuthResult(
+                False,
+                f"Unknown target '{target}'",
+                "denied",
+                target,
+                None,
+                denial_code="unknown_target",
+            )
 
         # 2. Check block_patterns
         block_result = self._check_block_patterns(command)
@@ -472,6 +495,7 @@ class AuthorizationManager:
                     target,
                     None,
                     sudo_denied=True,
+                    denial_code="sudo_denied",
                 )
             logger.info(
                 "Command '%s' allowed by default for target '%s'", command, target
@@ -508,6 +532,7 @@ class AuthorizationManager:
                         target,
                         api_entry["name"],
                         sudo_denied=True,
+                        denial_code="sudo_denied",
                     )
                 logger.info(
                     "Command '%s' allowed by API key '%s' for target '%s'",
@@ -552,6 +577,7 @@ class AuthorizationManager:
                         target,
                         None,
                         sudo_denied=True,
+                        denial_code="sudo_denied",
                     )
                 logger.info(
                     "Command '%s' allowed by network '%s' (%s) for target '%s'",
@@ -570,9 +596,20 @@ class AuthorizationManager:
                 )
 
         # 7. Deny
-        reason = f"denied: not in any allow list for target {target}"
-        logger.info("Command '%s' denied for target '%s'", command, target)
-        return AuthResult(False, reason, "denied", target, None)
+        reason, denial_code = self._build_deny_reason(target, source_ip, net_entry)
+        logger.info(
+            "Command '%s' denied for target '%s': %s", command, target, reason
+        )
+        if denial_code == "network_no_match":
+            self._warn_unmatched_network(source_ip, target)
+        return AuthResult(
+            False,
+            reason,
+            "denied",
+            target,
+            None,
+            denial_code=denial_code,
+        )
 
     def list_allowed_commands(
         self,
@@ -624,6 +661,8 @@ class AuthorizationManager:
             if "*" in collected:
                 return ["*"]
             commands.update(collected)
+        elif self._rules.networks:
+            self._warn_unmatched_network(source_ip, target)
 
         return sorted(commands)
 
@@ -651,6 +690,7 @@ class AuthorizationManager:
                 "blocked:redirection-target",
                 "",
                 None,
+                denial_code="blocked",
             )
         return None
 
@@ -667,7 +707,14 @@ class AuthorizationManager:
         if found:
             reason = f"blocked: dangerous shell pattern(s) — {', '.join(found)}"
             logger.debug("Command '%s' %s", command, reason)
-            return AuthResult(False, reason, "blocked:dangerous-patterns", "", None)
+            return AuthResult(
+                False,
+                reason,
+                "blocked:dangerous-patterns",
+                "",
+                None,
+                denial_code="blocked",
+            )
         return None
 
     def update_rules(self, config_data: dict | None = None) -> None:
@@ -679,6 +726,9 @@ class AuthorizationManager:
         """
         data = self._config_manager.data if config_data is None else config_data
         self._rules = self._build_snapshot(data)  # single atomic reference swap
+        # A config change may fix the ranges; allow the warning to fire again.
+        with self._network_warn_lock:
+            self._warned_network_sources.clear()
 
     def refresh(self) -> None:
         """Callback-compatible wrapper around ``update_rules``."""
@@ -738,6 +788,7 @@ class AuthorizationManager:
                     f"blocked:{pattern} (timeout)",
                     "",
                     None,
+                    denial_code="blocked",
                 )
             if match:
                 logger.debug(
@@ -749,6 +800,7 @@ class AuthorizationManager:
                     f"blocked:{pattern}",
                     "",
                     None,
+                    denial_code="blocked",
                 )
         return None
 
@@ -768,6 +820,93 @@ class AuthorizationManager:
             if verify_api_key(api_key, entry["key_hash"]):
                 return entry
         return None
+
+    def _build_deny_reason(
+        self,
+        target: str,
+        source_ip: str | None,
+        net_entry: dict | None,
+    ) -> tuple[str, str]:
+        """Build the fall-through denial reason and its bounded denial code.
+
+        Distinguishes the implicit deny of a config with no network rules
+        from a network rule that was configured but did not match the
+        observed source ("network_no_match") and from a matched network rule
+        that has no allow entry for this target/command ("network_no_rule").
+
+        Args:
+            target: SSH target ID the check ran for.
+            source_ip: Observed client IP, or ``None`` when unavailable.
+            net_entry: The matched network entry, or ``None`` when no rule
+                matched *source_ip*.
+
+        Returns:
+            ``(reason, denial_code)``.
+        """
+        networks = self._rules.networks
+        if not networks:
+            return f"denied: not in any allow list for target {target}", "not_allowed"
+
+        if net_entry is not None:
+            return (
+                f"denied: not in any allow list for target {target}; "
+                f"network rule '{net_entry.get('name')}' "
+                f"({net_entry.get('range')}) matched observed source "
+                f"{source_ip or 'no source IP'}, but allows no matching "
+                "command for this target",
+                "network_no_rule",
+            )
+
+        configured = ", ".join(
+            f"{entry.get('name')}={entry.get('range')}" for entry in networks
+        )
+        return (
+            f"denied: not in any allow list for target {target}; "
+            f"no network rule matched observed source "
+            f"{source_ip or 'no source IP'} "
+            f"(configured ranges: {configured})",
+            "network_no_match",
+        )
+
+    def _warn_unmatched_network(
+        self, source_ip: str | None, target: str
+    ) -> None:
+        """Log a WARNING once per observed source that matched no network rule.
+
+        Explains the most common cause: in containerized deployments behind
+        Docker's bridge network / published port, the observed source is the
+        bridge gateway address (e.g. ``172.18.0.1``), not the client's LAN
+        address, so LAN-bound network rules never match.
+
+        Args:
+            source_ip: Observed client IP, or ``None`` when unavailable.
+            target: SSH target ID currently being evaluated.
+        """
+        key = source_ip or "<no source IP>"
+        with self._network_warn_lock:
+            if key in self._warned_network_sources:
+                return
+            # Bound the set so arbitrary source IPs cannot grow it without
+            # limit in long-running deployments.
+            if len(self._warned_network_sources) < _MAX_WARNED_NETWORK_SOURCES:
+                self._warned_network_sources.add(key)
+
+        configured = ", ".join(
+            f"{entry.get('name')}={entry.get('range')}"
+            for entry in self._rules.networks
+        )
+        logger.warning(
+            "No network rule matched observed source %s for target '%s' "
+            "(configured ranges: %s). If the server runs in Docker with a "
+            "published port, the observed source is the bridge/gateway "
+            "address, not the client's LAN address: use host networking, or "
+            "add the proxy/gateway address to settings.trusted_proxies so "
+            "X-Forwarded-For is honoured. See docs/SECURITY.md -> Network "
+            "Authorization.",
+            key,
+            target,
+            configured,
+        )
 
     def _match_network(self, source_ip: str | None) -> dict | None:
         """Parse *source_ip* and find a matching network entry.

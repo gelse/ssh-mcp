@@ -586,27 +586,79 @@ IP addresses.
 
 ## Network Authorization
 
-The authorization engine supports **IP-based allowlisting** bound to specific
-API keys. When configured, a command is only allowed if the client's source
-IP matches one of the permitted CIDR ranges:
+Network rules allow commands based on the **observed client source IP**
+matching a configured CIDR range. They are evaluated after the API key layer,
+and every entry carries one `range` and its own `rules` list:
 
 ```json
 {
   "allowed_commands": {
     "networks": [
       {
-        "api_key_id": "ops-team-key",
-        "ranges": ["10.0.0.0/8", "172.16.0.0/12"],
-        "commands": ["docker", "systemctl", "journalctl"]
+        "name": "home-lan",
+        "range": "10.0.0.0/8",
+        "rules": [
+          {
+            "targets": ["web-1"],
+            "commands": ["docker", "systemctl", "journalctl"]
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-Network rules are evaluated **after** API key rules in the authorization chain,
-providing defense-in-depth: a stolen API key is useless from outside the
-approved network range.
+Network rules provide defense-in-depth alongside API key rules: a stolen API
+key is useless from outside the approved network range.
+
+### Network rules in Docker deployments
+
+**The observed source is the TCP peer address, not the client's LAN address.**
+With Docker's default bridge network and published ports (the `compose.yaml`
+setup), the peer is the Docker bridge gateway or userland proxy, for example
+`172.18.0.1`. A `networks` rule bound to the client LAN (e.g.
+`192.168.1.0/24`) therefore never matches. The reverse is also a risk: a rule
+whose range includes the bridge gateway matches *every* client that reaches
+the published port.
+
+Choose one of these ways to make the effective source match your rule:
+
+- **Host networking** (`network_mode: host`) — the container sees the real
+  client address, so LAN-bound ranges work directly. The port is then exposed
+  on every host interface.
+- **Trusted reverse proxy** (recommended behind Traefik/nginx) — keep bridge
+  networking, add the proxy's address as seen by the container (typically the
+  Docker bridge gateway, e.g. `172.18.0.1`, as in
+  [`examples/config-network-auth.json`](../examples/config-network-auth.json))
+  to `settings.trusted_proxies`, and have the proxy set or append
+  `X-Forwarded-For`. The effective source is then the real client address from
+  the header (see [Client IP Extraction](#client-ip-extraction)).
+- **Bind to the observed source** — use the gateway address as the rule range.
+  This grants access to *every* client that reaches the published port, so
+  pair it with API key rules or proxy-level restrictions.
+
+### Diagnosing network denials
+
+A denial caused by a network source mismatch is distinguishable from a plain
+fall-through deny:
+
+- The `auth.deny` log entry records the observed `source_ip`, and its `reason`
+  states `no network rule matched observed source <ip> (configured ranges: …)`.
+  When a rule matched the source but has no allow entry for the target/command,
+  the reason says so instead (`network rule '<name>' (<range>) matched observed
+  source <ip>, but allows no matching command for this target`).
+- The first evaluation for a non-matching observed source logs a WARNING
+  naming the source and configured ranges and pointing to this section, once
+  per source.
+- `mcpssh_auth_denials_total{reason}` uses a bounded denial code:
+  `network_no_match` (no rule matched the source), `network_no_rule` (a rule
+  matched the source but not this target/command), or `not_allowed` (no
+  network rules configured).
+- The client-facing error remains the generic `Command not authorized`, so
+  configuration details never reach the caller; diagnose from the server logs.
+  `ssh_list_allowed_commands` likewise shows only the effective allow set and
+  does not say which layer produced it.
 
 ### Request context fallbacks
 
