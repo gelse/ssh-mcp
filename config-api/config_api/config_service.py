@@ -322,10 +322,15 @@ class ConfigService:
                 "checkcommand": checkcommand,
             }
         except MCPClientError as e:
+            logger.warning(
+                "MCP server unreachable during check_ssh_target for '%s': %s",
+                name,
+                e,
+            )
             return {
                 "success": False,
                 "output": "",
-                "error": f"MCP server unreachable: {e}",
+                "error": "MCP server unreachable",
                 "exit_code": -1,
                 "checkcommand": checkcommand,
             }

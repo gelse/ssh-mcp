@@ -2282,22 +2282,29 @@ class TestCheckSSHTarget:
         assert result["success"] is False
         assert "target not found" in result["error"]
 
-    def test_standalone_mode_mcp_client_error(self, tmp_path: Path) -> None:
-        """MCPClientError is caught and returned as error dict."""
+    def test_standalone_mode_mcp_client_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """MCPClientError details are logged server-side, not returned."""
         from config_api.config_service import ConfigService
         from config_api.mcp_client import MCPClientError
 
         _write_config(tmp_path / DEFAULT_CONFIG_FILENAME, _config_with_checkcommand())
         svc = ConfigService(config_dir=str(tmp_path))
 
-        with patch("config_api.config_service.MCPClient") as MockMCP:
-            MockMCP.return_value.call_tool.side_effect = MCPClientError(
-                "connection refused"
-            )
-            result = svc.check_ssh_target("test-server")
+        with caplog.at_level("WARNING", logger="config_api.config_service"):
+            with patch("config_api.config_service.MCPClient") as MockMCP:
+                MockMCP.return_value.call_tool.side_effect = MCPClientError(
+                    "Failed to connect to MCP server at http://mcp-ssh:8080/mcp: "
+                    "connection refused"
+                )
+                result = svc.check_ssh_target("test-server")
 
         assert result["success"] is False
-        assert "unreachable" in result["error"]
+        assert result["error"] == "MCP server unreachable"
+        assert "mcp-ssh" not in result["error"]
+        assert "connection refused" not in result["error"]
+        assert "connection refused" in caplog.text
 
     # -- common paths (both modes) -----------------------------------------
 
