@@ -1440,12 +1440,33 @@ function apiKeyRulesContext(apiKeys, keyIdx, sshTargets, defaultRules) {
 }
 
 /**
+ * Delay before a copied API key is wiped from the system clipboard.
+ *
+ * @type {number}
+ */
+const API_KEY_CLIPBOARD_CLEAR_MS = 30 * 1000;
+
+/**
  * Show a freshly generated API key once, with a copy button.
+ *
+ * Copying warns that the key lands on the system clipboard and schedules the
+ * clipboard to be cleared again after a short delay.
  *
  * @param {string} plaintext - the key to display; it is never shown again
  * @returns {void}
  */
 function showCreatedKeyModal(plaintext) {
+  let clipboardClearTimer = null;
+  const scheduleClipboardClear = () => {
+    if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = setTimeout(() => {
+      clipboardClearTimer = null;
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText('')
+        .then(() => showToast('Clipboard cleared'))
+        .catch(() => {});
+    }, API_KEY_CLIPBOARD_CLEAR_MS);
+  };
   showModal('Key Created (save this now)', () => {
     const div = el('div', 'space-y-3');
     const infoP = el('p', 'text-sm text-gray-700');
@@ -1459,6 +1480,11 @@ function showCreatedKeyModal(plaintext) {
     copyBtn.id = 'm-copy-btn';
     copyBtn.textContent = 'Copy to clipboard';
     div.appendChild(copyBtn);
+    const warningP = el('p', 'text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-2');
+    warningP.id = 'm-copy-warning';
+    warningP.textContent = 'Copying puts the key on your system clipboard, where other applications can read it. ' +
+      'Paste it straight into your secrets manager — the clipboard is cleared again after 30 seconds.';
+    div.appendChild(warningP);
     return div;
   }, async () => {
     // Just close the modal
@@ -1468,7 +1494,10 @@ function showCreatedKeyModal(plaintext) {
       copyBtn.addEventListener('click', () => {
         if (!navigator.clipboard) { showToast('Clipboard unavailable', 'error'); return; }
         navigator.clipboard.writeText(plaintext)
-          .then(() => showToast('Copied to clipboard'))
+          .then(() => {
+            showToast('Copied — clipboard clears in 30 seconds');
+            scheduleClipboardClear();
+          })
           .catch(() => showToast('Failed to copy', 'error'));
       });
     }
