@@ -9,3 +9,5 @@ config/
 secrets.json
 plans/
 test_logs_relative/
+# AI workitem reviews (local only)
+reviews/

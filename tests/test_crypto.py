@@ -1,7 +1,7 @@
 """Direct unit tests for :mod:`lib.crypto` (API-key hashing/verification).
 
-Covers the PBKDF2 output format, round-trip verification, legacy
-SHA-256 verification, random per-key salts, and malformed inputs.
+Covers the PBKDF2 output format, round-trip verification, rejection of
+legacy SHA-256 hashes, random per-key salts, and malformed inputs.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from lib.constants import (
 )
 from lib.crypto import hash_api_key, verify_api_key
 
-# sha256("test") — a legacy-format hash used in the sample config.
+# sha256("test") — a legacy-format hash that verify_api_key() must reject.
 LEGACY_SHA256_TEST = (
     "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 )
@@ -102,12 +102,9 @@ class TestVerifyApiKey:
         assert verify_api_key("", h) is True
         assert verify_api_key("x", h) is False
 
-    def test_legacy_sha256_verifies(self):
-        """Legacy sha256: format hashes still verify."""
-        assert verify_api_key("test", LEGACY_SHA256_TEST) is True
-
-    def test_legacy_sha256_wrong_key_fails(self):
-        """A wrong key against a legacy sha256: hash fails."""
+    def test_legacy_sha256_rejected(self):
+        """Legacy sha256: hashes no longer verify, for any key."""
+        assert verify_api_key("test", LEGACY_SHA256_TEST) is False
         assert verify_api_key("wrong", LEGACY_SHA256_TEST) is False
 
     def test_unknown_format_returns_false(self):
@@ -123,10 +120,6 @@ class TestVerifyApiKey:
     def test_pbkdf2_invalid_hex_returns_false(self):
         """Non-hex salt/hash parts are rejected without raising."""
         assert verify_api_key("key", "pbkdf2:sha256:100000$zz$zz") is False
-
-    def test_legacy_sha256_nonmatching_digest_fails(self):
-        """A legacy sha256: value that is not the key's digest fails."""
-        assert verify_api_key("key", "sha256:nothex") is False
 
     def test_verify_api_key_uses_timing_safe_comparison(self):
         """Verify secrets.compare_digest is used for timing-safe comparison."""

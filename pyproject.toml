@@ -1,0 +1,7 @@
+[project]
+name = "ssh-mcp"
+version = "0.4.0"
+description = "MCP gateway for controlled SSH access with per-client auth, command policies, and audit logging."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"

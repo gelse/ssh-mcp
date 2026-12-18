@@ -16,8 +16,8 @@ from lib.secrets import SecretsManager
 # Helpers
 # ---------------------------------------------------------------------------
 
-VALID_HASH = "sha256:" + ("a" * 64)
-VALID_HASH_2 = "sha256:" + ("b" * 64)
+VALID_HASH = "pbkdf2:sha256:100000$" + ("a" * 32) + "$" + ("a" * 64)
+VALID_HASH_2 = "pbkdf2:sha256:100000$" + ("b" * 32) + "$" + ("b" * 64)
 
 
 def _write_secrets(tmpdir: str, secrets_dict: dict) -> str:

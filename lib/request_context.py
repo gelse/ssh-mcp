@@ -186,7 +186,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
        returns ``429 Too Many Requests`` on violation.
     2. Stores the Starlette ``Request`` in a context variable.
     3. Extracts the client IP (honoring ``X-Forwarded-For`` only when
-       the direct peer is in *trusted_proxies*), normalizes it with
+       the direct peer is in *trusted_proxies*, selecting the rightmost
+       hop that is not itself a trusted proxy), normalizes it with
        :func:`ipaddress.ip_address` (collapsing IPv4-mapped IPv6).
     4. Extracts the API key from ``X-API-Key`` or ``Authorization:
        Bearer <key>`` headers and performs basic format validation.
@@ -298,8 +299,17 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         is non-empty AND the direct connection peer is in that list;
         otherwise the direct peer address is used.  This prevents clients
         from spoofing their IP when the server is not sitting behind a
-        known reverse proxy.  Extracted values are normalized via
-        :meth:`_normalize_ip`; invalid addresses are replaced with
+        known reverse proxy.
+
+        When the header is honored, the client is selected as the
+        **rightmost untrusted hop** (see :meth:`_select_forwarded_hop`):
+        append-style proxies (Traefik, nginx ``$proxy_add_x_forwarded_for``)
+        forward ``<client-supplied…, real-client>``, so the rightmost
+        untrusted hop — not the client-controlled leftmost entry — is the
+        real client.  If the header contains no usable hop, the result is
+        :data:`~lib.constants.FALLBACK_CLIENT_IP` (never the direct peer,
+        which would be the proxy itself).  Extracted values are normalized
+        via :meth:`_normalize_ip`; invalid addresses are replaced with
         :data:`~lib.constants.FALLBACK_CLIENT_IP`.
         """
         forwarded = request.headers.get("X-Forwarded-For", "")
@@ -314,7 +324,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             )
 
         if use_xff:
-            raw_ip = forwarded.split(",")[0].strip()
+            selected = RequestContextMiddleware._select_forwarded_hop(
+                forwarded, trusted_proxies or []
+            )
+            if selected is None:
+                return FALLBACK_CLIENT_IP
+            raw_ip = selected
         elif direct_ip is not None:
             raw_ip = direct_ip
         else:
@@ -324,6 +339,42 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         if normalized is not None:
             return normalized
         return FALLBACK_CLIENT_IP
+
+    @staticmethod
+    def _select_forwarded_hop(forwarded: str, trusted_proxies: list[str]) -> str | None:
+        """Pick the client IP from a trusted proxy's ``X-Forwarded-For`` chain.
+
+        The comma-separated hops are walked from the right (the end the
+        closest proxy appended): the first hop that normalizes to a valid
+        address **not** in *trusted_proxies* is returned.  Hops that are
+        themselves trusted proxies (intermediary proxies in a chain append
+        their own address) and malformed hops are skipped, so spoofed
+        client-supplied entries to the left of the real client are never
+        selectable.  When every hop is trusted, the leftmost hop is
+        returned so a chain of only trusted proxies still resolves
+        deterministically.
+
+        Args:
+            forwarded: Raw ``X-Forwarded-For`` header value.
+            trusted_proxies: Normalized proxy IPs whose hops are skipped
+                (entries are normalized at config load time).
+
+        Returns:
+            The selected hop (normalized when it came from the walk), or
+            ``None`` when the header carries no usable entry at all.
+        """
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        if not hops:
+            return None
+        trusted = set(trusted_proxies)
+        for hop in reversed(hops):
+            normalized = RequestContextMiddleware._normalize_ip(hop)
+            if normalized is None:
+                continue
+            if normalized not in trusted:
+                return normalized
+        # Every valid hop is a trusted proxy — fall back to the leftmost hop.
+        return hops[0]
 
     @staticmethod
     def _extract_api_key(request: Request) -> str | None:

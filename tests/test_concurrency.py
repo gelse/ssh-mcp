@@ -31,7 +31,7 @@ import pytest
 from lib.auth import (
     AuthorizationManager,
     RulesSnapshot,
-    _extract_base_command,
+    match_rule_tokens,
 )
 from lib.config import ConfigManager
 from lib.connection_pool import SSHConnectionPool
@@ -266,22 +266,14 @@ def test_concurrent_auth_checks_see_consistent_state_during_reload(
     def _default_allows(rules: "RulesSnapshot", command: str) -> bool:
         """True when *command* is allowed by *rules* for ``AUTH_TARGET``.
 
-        Mirrors :meth:`AuthorizationManager._is_command_allowed_by_rules` for
-        the default-rules layer; a rule matches the target via ``"*"`` or the
-        exact target name and allows the command via ``"*"`` or an exact
-        base-command match.
+        Delegates to :func:`lib.auth.match_rule_tokens` — the production
+        matcher itself — so this stress test can never drift from the
+        engine it exercises.
         """
-        base = _extract_base_command(command)
-        if not base:
-            return False
-        for rule in rules.default_rules:
-            targets = rule.get("targets", [])
-            commands = rule.get("commands", [])
-            if "*" not in targets and AUTH_TARGET not in targets:
-                continue
-            if "*" in commands or base in commands:
-                return True
-        return False
+        return (
+            match_rule_tokens(command, rules.default_rules, AUTH_TARGET)
+            is not None
+        )
 
     def _pattern_blocked(rules: "RulesSnapshot", command: str) -> bool:
         """True when *command* matches one of *rules*' compiled block patterns."""

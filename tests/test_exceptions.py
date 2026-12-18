@@ -18,6 +18,7 @@ from lib.exceptions import (
     MCPSSHError,
     PathValidationError,
     RateLimitError,
+    RegexTimeoutError,
     SecretsError,
     ServiceUnavailableError,
     SSHAuthenticationError,
@@ -39,6 +40,7 @@ ALL_SUBCLASSES = [
     FileTransferError,
     PathValidationError,
     RateLimitError,
+    RegexTimeoutError,
     ServiceUnavailableError,
     ShutdownError,
 ]
@@ -145,6 +147,10 @@ class TestConcreteSubclassBasics:
     def test_authorization_error(self):
         with pytest.raises(AuthorizationError, match="denied"):
             raise AuthorizationError("command denied")
+
+    def test_regex_timeout_error(self):
+        with pytest.raises(RegexTimeoutError, match="timed out"):
+            raise RegexTimeoutError("match timed out")
 
     def test_path_validation_error_is_file_transfer_error(self):
         """PathValidationError is catchable as FileTransferError."""

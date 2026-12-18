@@ -61,6 +61,7 @@ from lib.constants import (
     DEFAULT_SSH_KEY_FILENAME,
     DEFAULT_SSH_PORT,
     DEFAULT_TRUSTED_PROXIES,
+    DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     DEFAULT_WATCHER_INTERVAL_SECONDS,
     HTTP_SERVICE_UNAVAILABLE,
     LOG_FORMAT_VERSION,
@@ -497,6 +498,9 @@ def create_app(
     file_transfer_service = FileTransferService(
         sandbox_root=sftp_settings.get("sandbox_root", DEFAULT_SFTP_SANDBOX_ROOT),
         max_path_length=sftp_settings.get("max_path_length", DEFAULT_MAX_SFTP_PATH_LENGTH),
+        upload_allowed_prefixes=sftp_settings.get(
+            "upload_allowed_prefixes", list(DEFAULT_UPLOAD_ALLOWED_PREFIXES)
+        ),
     )
 
     # --- Emit startup log entry ---

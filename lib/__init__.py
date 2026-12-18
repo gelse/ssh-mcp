@@ -1,6 +1,12 @@
 """Public re-exports for the SSH MCP server library."""
 
-from lib.auth import AuthResult, AuthorizationManager, RulesSnapshot
+from lib.auth import (
+    AuthResult,
+    AuthorizationManager,
+    RulesSnapshot,
+    match_rule_tokens,
+    normalize_rules,
+)
 from lib.config import build_default_config, ConfigManager
 from lib.config_migration import migrate_config
 from lib.command_security import (
@@ -8,6 +14,7 @@ from lib.command_security import (
     segment_command,
     split_command_segments as segment_command_chunks,
     strip_redirects,
+    tokenize_command,
 )
 from lib.log_composite import CompositeLogger
 from lib.log_target_stdout import StdoutLogger
@@ -16,7 +23,6 @@ from lib.log_target_jsonfile import JsonFileLogger
 from lib.log_manager import LoggingManager
 from lib.constants import (
     ACTIVE_LOG_FILENAME,
-    API_KEY_HASH_PREFIX,
     APP_NAME,
     APP_VERSION,
     SERVER_BIND_HOST,
@@ -41,6 +47,8 @@ from lib.constants import (
     DEFAULT_LOG_BACKUP_COUNT,
     DEFAULT_REDOGS_TIMEOUT_SECONDS,
     REDOGS_DANGEROUS_PATTERNS,
+    REDOGS_MATCH_EXECUTOR_MAX_WORKERS,
+    REDOGS_MATCH_EXECUTOR_THREAD_PREFIX,
     DEFAULT_LOG_DIR,
     DEFAULT_LOG_MAX_SIZE_MB,
     DEFAULT_MAX_CONCURRENT_SSH_CONNECTIONS,
@@ -94,7 +102,7 @@ from lib.constants import (
     SUPPORTED_LOG_TARGETS,
     DEFAULT_TEXT_LOG_FORMAT,
 )
-from lib.crypto import hash_api_key, verify_api_key
+from lib.crypto import generate_api_key, hash_api_key, verify_api_key
 from lib.exceptions import (
     AuthorizationError,
     ConfigError,
@@ -104,11 +112,13 @@ from lib.exceptions import (
     MCPSSHError,
     PathValidationError,
     RateLimitError,
+    RegexTimeoutError,
     SecretsError,
     ServiceUnavailableError,
     ShutdownError,
     SSHAuthenticationError,
     SSHConnectionError,
+    UploadPrefixError,
 )
 from lib.file_transfer import FileTransferService
 from lib.rate_limiter import RateLimiter, RateLimitMiddleware
@@ -131,8 +141,16 @@ from lib.ssh_operations import (
     build_auth_target,
     check_ssh_connection,
     execute_ssh_command,
+    resolve_command_paths,
 )
 from lib.sudo import SudoHandler
+from lib.sudoers import (
+    collect_sudo_grants,
+    is_command_name,
+    is_sudoers_path,
+    render_sudoers,
+    sudoers_filename,
+)
 from lib.sanitize import (
     sanitize_command,
     sanitize_log_string,
@@ -151,6 +169,9 @@ from lib.types import (
     ServerInfo,
     ServerListResult,
     SSHTarget,
+    SudoersCommand,
+    SudoersDocument,
+    SudoGrants,
 )
 
 __all__ = [
@@ -167,6 +188,7 @@ __all__ = [
     "segment_command",
     "segment_command_chunks",
     "strip_redirects",
+    "tokenize_command",
     # Rate limiting
     "RateLimiter",
     "RateLimitMiddleware",
@@ -176,12 +198,15 @@ __all__ = [
     "safe_regex_search",
     "DEFAULT_REDOGS_TIMEOUT_SECONDS",
     "REDOGS_DANGEROUS_PATTERNS",
+    "REDOGS_MATCH_EXECUTOR_MAX_WORKERS",
+    "REDOGS_MATCH_EXECUTOR_THREAD_PREFIX",
     # Services
     "SudoHandler",
     "SSHClientManager",
     "FileTransferService",
     "FileTransferError",
     "PathValidationError",
+    "UploadPrefixError",
     "MCPSSHError",
     "ConfigError",
     "ConfigMigrationError",
@@ -189,6 +214,7 @@ __all__ = [
     "SSHConnectionError",
     "AuthorizationError",
     "RateLimitError",
+    "RegexTimeoutError",
     "SecretsError",
     "ServiceUnavailableError",
     "ShutdownError",
@@ -198,6 +224,8 @@ __all__ = [
     "AuthResult",
     "AuthorizationManager",
     "RulesSnapshot",
+    "match_rule_tokens",
+    "normalize_rules",
     "SecretsManager",
     "parse_size_bytes",
     # Request context
@@ -211,6 +239,7 @@ __all__ = [
     "sanitize_log_string",
     "sanitize_target_name",
     # Crypto
+    "generate_api_key",
     "hash_api_key",
     "verify_api_key",
     # Constants
@@ -231,7 +260,6 @@ __all__ = [
     "RESTRICTED_FILE_MODE",
     "SECRETS_FILE_MODE",
     "SETTING_KEY_TYPES",
-    "API_KEY_HASH_PREFIX",
     "PBKDF2_ALGO",
     "PBKDF2_HASH_FUNC",
     "PBKDF2_ITERATIONS",
@@ -293,6 +321,13 @@ __all__ = [
     "build_auth_target",
     "check_ssh_connection",
     "execute_ssh_command",
+    "resolve_command_paths",
+    # Sudoers drop-in generation
+    "collect_sudo_grants",
+    "is_command_name",
+    "is_sudoers_path",
+    "render_sudoers",
+    "sudoers_filename",
     # Types
     "ServerInfo",
     "ServerListResult",
@@ -305,4 +340,7 @@ __all__ = [
     "FileUploadResult",
     "HealthCheckResult",
     "SSHTarget",
+    "SudoGrants",
+    "SudoersCommand",
+    "SudoersDocument",
 ]

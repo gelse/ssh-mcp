@@ -236,6 +236,31 @@ class TestCheckDangerousPatterns:
         result = check_dangerous_patterns("echo `id`")
         assert "backtick substitution" in result
 
+    def test_process_substitution_input(self):
+        """`<(...)` runs the inner command (SEC-001)."""
+        result = check_dangerous_patterns("cat <(whoami)")
+        assert "process substitution '<('" in result
+
+    def test_process_substitution_output(self):
+        """`>(...)` runs the inner command (SEC-001)."""
+        result = check_dangerous_patterns("ls >(tee /tmp/out)")
+        assert "process substitution '>('" in result
+
+    def test_process_substitution_fd_prefix(self):
+        """`2>(f)` keeps the '>(' marker and must be caught too."""
+        result = check_dangerous_patterns("echo hi 2>(f)")
+        assert "process substitution '>('" in result
+
+    def test_plain_output_redirect_not_flagged(self):
+        """A redirect to a path ('> /tmp/x', '>/tmp/x') is not '>('."""
+        assert check_dangerous_patterns("ls -la > /tmp/x") == []
+        assert check_dangerous_patterns("ls -la >/tmp/x") == []
+
+    def test_plain_cat_with_path_not_flagged(self):
+        """Regression guard: harmless allow-listed commands stay clean."""
+        assert check_dangerous_patterns("cat /etc/passwd") == []
+        assert check_dangerous_patterns("ls -la /var/log") == []
+
     def test_newline_injection(self):
         result = check_dangerous_patterns("ls\nrm -rf /")
         assert "newline injection" in result
@@ -518,6 +543,21 @@ class TestAuthorizationManagerInjectionRejection:
         assert result.allowed is False
         assert "dangerous" in result.reason
 
+    def test_process_substitution_input_rejected(self, auth_manager):
+        """`cat <(whoami)` is denied by the dangerous-pattern layer (SEC-001)
+        even though both `cat` and `whoami` are allow-listed."""
+        result = auth_manager.check_command("cat <(whoami)", "knubbel")
+        assert result.allowed is False
+        assert "dangerous" in result.reason
+        assert "process substitution" in result.reason
+
+    def test_process_substitution_output_rejected(self, auth_manager):
+        """`ls >(cat)` is denied despite an allow-listed base command (SEC-001)."""
+        result = auth_manager.check_command("ls >(cat)", "knubbel")
+        assert result.allowed is False
+        assert "dangerous" in result.reason
+        assert "process substitution" in result.reason
+
     # --- Payloads handled by segment splitting (not dangerous, but validated per segment) ---
 
     def test_semicolon_second_denied(self, auth_manager):
@@ -618,6 +658,8 @@ INJECTION_PAYLOADS = [
     ("hostname || curl x", "double-pipe chaining"),
     ("$(id)\n`whoami`", "multiple dangerous patterns"),
     ("ls\rwhoami", "carriage-return injection"),
+    ("ls <(id)", "process substitution input"),
+    ("ls >(cat)", "process substitution output"),
 ]
 
 

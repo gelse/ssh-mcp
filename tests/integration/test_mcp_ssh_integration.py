@@ -37,6 +37,8 @@ from docker.errors import NotFound, APIError as DockerError  # noqa: E402
 paramiko = pytest.importorskip("paramiko")
 from paramiko import RSAKey as _ParamikoRSAKey  # noqa: E402
 
+from lib.crypto import hash_api_key  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -627,7 +629,7 @@ def setup_config_with_api_keys(
     config["allowed_commands"]["default"] = [
         {"targets": ["*"], "commands": default_commands or ["ls", "hostname"]}
     ]
-    key_hash = "sha256:" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    key_hash = hash_api_key(api_key)
     config["allowed_commands"]["api_keys"] = [
         {
             "name": "integration-test-key",
@@ -788,6 +790,22 @@ def _make_valid_config(servers: dict) -> dict:
         "settings": {
             "max_output_length": 50000,
             "command_timeout_max": 120,
+            # Restrict SFTP transfers to /tmp so every file-transfer test
+            # exercises sandbox enforcement (SEC-003).  FileTransferService
+            # is built once at startup, so sandbox_root only takes effect
+            # from this pre-boot seed, not from a hot-reload swap.
+            "sftp": {
+                "sandbox_root": "/tmp",
+                # Upload destination policy (SEC-004).  FileTransferService is
+                # built once at startup, so this list only takes effect from
+                # the pre-boot seed, not from a hot-reload swap.  It matches
+                # the shipped default; the point of seeding it is to make the
+                # policy explicit for the file-transfer tests below.
+                "upload_allowed_prefixes": ["/tmp", "/home"],
+            },
+            "logging": {
+                "log_targets": [{"target": "stdout"}]
+            },
             # Disable rate limiting: the integration suite issues a very high
             # volume of /mcp requests from a single source IP (the Docker
             # bridge gateway), which would otherwise exhaust the shared 60-request
@@ -1329,6 +1347,211 @@ class TestFileTransfer:
         assert got == payload
         assert hashlib.md5(got).hexdigest() == hashlib.md5(payload).hexdigest()
 
+    # ------------------------------------------------------------------
+    # SEC-003 — sandbox enforced against paths resolved on the target
+    # ------------------------------------------------------------------
+
+    def test_ssh_upload_symlink_escape_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """An upload through a target-side symlink out of the sandbox fails.
+
+        ``sandbox_root`` is "/tmp" (seeded pre-boot in
+        ``_make_valid_config``).  The symlink lives on the SSH target only —
+        the mcp-ssh container has no such link — so only the target-side
+        ``SFTP realpath`` check (SEC-003) can catch the escape.
+        """
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "ln -sfn /etc /tmp/sec003_link"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_link/sec003_pwned.conf",
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected sandbox error, got: {text!r}"
+        assert error["error_type"] == "PathValidationError"
+        assert "invalid file path" in error["message"].lower()
+
+        # Nothing may have been written through the symlink.
+        exit_code, _ = ssh_container.exec_run(
+            ["bash", "-c", "test ! -e /etc/sec003_pwned.conf"]
+        )
+        assert exit_code == 0, "upload escaped the sandbox"
+
+    def test_ssh_download_symlink_escape_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """A download through a target-side symlink out of the sandbox fails."""
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "ln -sfn /etc /tmp/sec003_link"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_link/passwd",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected sandbox error, got: {text!r}"
+        assert error["error_type"] == "PathValidationError"
+        assert "root:" not in text, "download leaked content outside sandbox"
+
+    def test_ssh_upload_new_file_in_sandbox_allowed(self, mcp_url: str):
+        """A not-yet-existing destination in the sandbox still validates.
+
+        The target-side ``realpath`` cannot resolve the final component
+        (it does not exist yet), so this covers the nearest-existing-ancestor
+        fallback end to end.
+        """
+        remote_path = "/tmp/sec003_fresh_upload.txt"
+        payload = "fresh file\n"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": payload,
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {"server_name": "testbox", "remote_path": remote_path},
+        )
+        verify_file_contents(text, payload)
+
+    def test_ssh_upload_through_sandbox_symlink_allowed(
+        self, mcp_url: str, ssh_container
+    ):
+        """Symlinks that resolve *inside* the sandbox keep working."""
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c",
+             "mkdir -p /tmp/sec003_real && "
+             "chown testuser:testuser /tmp/sec003_real && "
+             "ln -sfn /tmp/sec003_real /tmp/sec003_oklink"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmp/sec003_oklink/payload.txt",
+                "content": "through symlink",
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        # The file landed at the symlink's target on the target host.
+        exit_code, output = ssh_container.exec_run(
+            ["bash", "-c", "cat /tmp/sec003_real/payload.txt"]
+        )
+        assert exit_code == 0, output.decode("utf-8", "replace")
+        assert output.decode("utf-8", "replace") == "through symlink"
+
+    # ------------------------------------------------------------------
+    # SEC-004 — upload destination prefixes (settings.sftp.
+    # upload_allowed_prefixes, default ["/tmp", "/home"]).  The raw-path
+    # layer runs before the sandbox check in FileTransferService._validate_path,
+    # so an out-of-policy path is attributed to UploadPrefixError here.
+    # ------------------------------------------------------------------
+
+    def test_ssh_upload_outside_prefix_policy_rejected(
+        self, mcp_url: str, ssh_container
+    ):
+        """An upload outside every allowed prefix fails with UploadPrefixError.
+
+        ``/var/tmp`` is writable on the target, so only policy — not
+        permissions — can block this destination.  The raw-path prefix layer
+        (SEC-004) rejects it before the /tmp sandbox check (SEC-003) is
+        reached, which is what the ``error_type`` assertion pins down.
+        """
+        remote_path = "/var/tmp/sec004_pwned.txt"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected prefix error, got: {text!r}"
+        assert error["error_type"] == "UploadPrefixError"
+        assert error["message"] == "Upload destination not allowed"
+        assert error["retryable"] is False
+
+        # Nothing may have been written.
+        exit_code, _ = ssh_container.exec_run(
+            ["bash", "-c", "test ! -e /var/tmp/sec004_pwned.txt"]
+        )
+        assert exit_code == 0, "upload bypassed the prefix policy"
+
+    def test_ssh_upload_prefix_boundary_near_miss_rejected(
+        self, mcp_url: str
+    ):
+        """A path sharing a prefix string but not a path component fails.
+
+        ``/tmpfoo`` starts with the characters ``/tmp`` but is not under the
+        ``/tmp`` directory; matching must be component-boundary aware.
+        """
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": "/tmpfoo/sec004.txt",
+                "content": "pwned",
+            },
+        )
+        error = json.loads(text)
+        assert error["error"] is True, f"Expected prefix error, got: {text!r}"
+        assert error["error_type"] == "UploadPrefixError"
+
+    def test_ssh_upload_within_default_prefix_allowed(
+        self, mcp_url: str
+    ):
+        """A destination under an allowed prefix still uploads and roundtrips."""
+        remote_path = "/tmp/sec004_allowed.txt"
+        payload = "in policy\n"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_upload_file",
+            {
+                "server_name": "testbox",
+                "remote_path": remote_path,
+                "content": payload,
+            },
+        )
+        assert text.startswith("OK: Uploaded"), f"Upload failed: {text!r}"
+
+        text = _call_tool(
+            mcp_url,
+            "ssh_download_file",
+            {"server_name": "testbox", "remote_path": remote_path},
+        )
+        verify_file_contents(text, payload)
+
 
 class TestAuthorizationFlows:
     """Integration tests for the layered authorization flows."""
@@ -1359,6 +1582,58 @@ class TestAuthorizationFlows:
         content = result.get("content", [])
         text = "".join(item.get("text", "") for item in content)
         assert "not authorized" in text.lower()
+
+    def test_process_substitution_blocked(self, mcp_url: str, switch_config):
+        """SEC-001: `<(`/`>(` process substitution is rejected even when the
+        base command is allow-listed."""
+        config = _make_valid_config(TEST_SSH_SERVERS)
+        config["block_patterns"] = []
+        config["allowed_commands"]["default"] = [
+            {"targets": ["*"], "commands": ["cat", "ls", "hostname", "date", "echo"]}
+        ]
+        switch_config(config, {"cat", "ls", "hostname", "date", "echo"})
+
+        for command in ("cat <(/etc/hostname)", "ls >(cat)"):
+            result = _mcp_request(
+                mcp_url,
+                "tools/call",
+                {
+                    "name": "ssh_execute_command",
+                    "arguments": {
+                        "server_name": "testbox",
+                        "command": command,
+                        "timeout": 10,
+                    },
+                },
+            )
+            if "result" in result:
+                result = result["result"]
+            content = result.get("content", [])
+            text = "".join(item.get("text", "") for item in content)
+            assert "not authorized" in text.lower(), (
+                f"process substitution not denied: {command!r} -> {text!r}"
+            )
+
+        # The same allow-listed commands still run without <( / >(
+        result = _mcp_request(
+            mcp_url,
+            "tools/call",
+            {
+                "name": "ssh_execute_command",
+                "arguments": {
+                    "server_name": "testbox",
+                    "command": "hostname",
+                    "timeout": 10,
+                },
+            },
+        )
+        if "result" in result:
+            result = result["result"]
+        content = result.get("content", [])
+        text = "".join(item.get("text", "") for item in content)
+        assert "not authorized" not in text.lower(), (
+            f"allow-listed 'hostname' unexpectedly denied: {text!r}"
+        )
 
     def test_command_allowed_by_api_key(self, mcp_url: str, switch_config):
         """A command only allowed via API key fails without it and passes with it."""
@@ -1995,6 +2270,121 @@ class TestConfigApiEnabled:
             body = json.loads(resp.read().decode())
             # JSON Schema must have a "type" or "$schema" key
             assert "type" in body or "$schema" in body
+
+
+class TestConfigApiSudoers:
+    """Tests for ``GET /api/config/ssh_targets/{name}/sudoers``."""
+
+    def _get(self, url: str, headers: dict) -> tuple[int, dict]:
+        """GET *url* and return ``(status, parsed_body)``."""
+        req = urllib.request.Request(url)
+        for key, value in headers.items():
+            req.add_header(key, value)
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode() or "{}")
+
+    def _put_allowed_commands(self, base_url: str, headers: dict, body: dict) -> None:
+        """Replace the allowed_commands section through the API."""
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"{base_url}/api/config/allowed_commands",
+            data=data,
+            method="PUT",
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            assert resp.status == 200
+
+    def test_unknown_target_returns_404(
+        self, config_api_url: str, config_api_auth_headers: dict,
+    ):
+        """An unknown target is a 404, not a 500."""
+        status, body = self._get(
+            f"{config_api_url}/api/config/ssh_targets/no-such-host/sudoers",
+            config_api_auth_headers,
+        )
+
+        assert status == 404
+        assert body["error_type"] == "KeyError"
+
+    def test_unrestricted_rule_is_skipped(
+        self, config_api_url: str, config_api_auth_headers: dict,
+    ):
+        """The seeded config grants sudo on everything, so nothing is written."""
+        status, body = self._get(
+            f"{config_api_url}/api/config/ssh_targets/testbox/sudoers",
+            config_api_auth_headers,
+        )
+
+        assert status == 200
+        assert body["target"] == "testbox"
+        assert body["username"] == "testuser"
+        assert body["filename"] == "mcp-ssh-testbox"
+        assert body["content"] == ""
+        assert body["skipped"] == ["default: sudo for every command"]
+
+    def test_resolves_command_paths_on_the_target(
+        self, config_api_url: str, config_api_auth_headers: dict,
+    ):
+        """A restricted rule is resolved over a real SSH connection."""
+        original = json.loads(
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"{config_api_url}/api/config/allowed_commands",
+                    headers=config_api_auth_headers,
+                ),
+                timeout=10.0,
+            ).read().decode()
+        )["data"]
+        try:
+            self._put_allowed_commands(
+                config_api_url,
+                config_api_auth_headers,
+                {
+                    "default": [
+                        {
+                            "targets": ["testbox"],
+                            "commands": ["ls", "definitely-not-installed"],
+                            "sudo_allowed": ["ls", "definitely-not-installed"],
+                        }
+                    ],
+                    "networks": [],
+                },
+            )
+
+            status, body = self._get(
+                f"{config_api_url}/api/config/ssh_targets/testbox/sudoers",
+                config_api_auth_headers,
+            )
+        finally:
+            self._put_allowed_commands(
+                config_api_url,
+                config_api_auth_headers,
+                {"default": original["default"], "networks": original["networks"]},
+            )
+
+        assert status == 200
+        assert [entry["command"] for entry in body["resolved"]] == ["ls"]
+        assert body["resolved"][0]["path"].endswith("/ls")
+        assert body["unresolved"] == ["definitely-not-installed"]
+        grant_lines = [
+            line
+            for line in body["content"].splitlines()
+            if line.startswith("testuser ALL")
+        ]
+        assert len(grant_lines) == 1
+        assert grant_lines[0].endswith(body["resolved"][0]["path"])
+        assert (
+            f"NOPASSWD: {body['resolved'][0]['path']}" in grant_lines[0]
+        )
+        assert "Cmnd_Alias" not in body["content"]
+        assert (
+            f"# not found on {body['host']}: definitely-not-installed"
+            in body["content"]
+        )
 
 
 class TestConfigApiDisabled:

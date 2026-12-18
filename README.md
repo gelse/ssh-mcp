@@ -58,7 +58,8 @@ Create a minimal config in `config/ssh-mcp-config.json`:
   "ssh_targets": {
     "my-server": {
       "host": "10.0.1.10",
-      "username": "deploy"
+      "username": "deploy",
+      "private_key": "/app/ssh_key"
     }
   },
   "allowed_commands": {
@@ -67,10 +68,21 @@ Create a minimal config in `config/ssh-mcp-config.json`:
         "targets": ["*"],
         "commands": ["hostname", "uptime", "free", "df"]
       }
-    ]
+    ],
+    "api_keys": [],
+    "networks": []
+  },
+  "settings": {
+    "max_output_length": 50000,
+    "command_timeout_max": 120
   }
 }
 ```
+
+`allowed_commands` needs all three sub-sections (`default`, `api_keys`,
+`networks`; the latter two may be empty), each target needs a
+`private_key` or `password`, and `settings` needs `max_output_length`
+and `command_timeout_max`. Everything else has a default.
 
 Generate an API key hash and add it to your config or
 `secrets.json` (see [Configuration](docs/CONFIGURATION.md#secrets)).
@@ -90,14 +102,26 @@ docker compose up -d --build
 
 Six MCP tools are available over Streamable HTTP:
 
-| Tool | Description |
-|------|-------------|
-| `ssh_list_servers` | List configured SSH targets |
-| `ssh_list_allowed_commands` | Show allowed commands for a target |
-| `ssh_execute_command` | Execute a command on a remote server |
-| `ssh_check_connection` | Test SSH connectivity to a target |
-| `ssh_download_file` | Download a file via SFTP |
-| `ssh_upload_file` | Upload a file via SFTP |
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `ssh_list_servers` | — | List configured SSH targets |
+| `ssh_list_allowed_commands` | `server_name` | Show allowed commands for a target |
+| `ssh_execute_command` | `server_name`, `command`, `timeout`, `sudo` | Execute a command on a remote server |
+| `ssh_check_connection` | `server_name`, `timeout` | Test SSH connectivity to a target |
+| `ssh_download_file` | `server_name`, `remote_path` | Download a file via SFTP |
+| `ssh_upload_file` | `server_name`, `remote_path`, `content`, `permissions` | Upload a file via SFTP |
+
+### `server_name` is the target
+
+Every tool that addresses a machine takes `server_name`, and its value is the
+**target**: a key in `ssh_targets`, the identifier rules list under `targets`,
+and the `target` field in authorization decisions and audit logs. The two
+names describe one thing.
+
+`"server_name": "web-1"` therefore addresses the `ssh_targets` entry `web-1`,
+and is authorized against every rule whose `targets` contains `web-1` or `*`.
+Passing a name that has no `ssh_targets` entry is denied by the first
+authorization layer — it is not an alias for a hostname.
 
 ### Tool Naming Convention
 
@@ -122,11 +146,12 @@ ssh-mcp is configured via JSON files with hot-reload
 | Area | Details |
 |------|---------|
 | SSH targets | Host, port, username, key, password |
-| Command policies | Block patterns, per-key/network allowlists |
+| Command policies | Block patterns, per-key/network allowlists, `sudo_allowed` |
+| Privileged commands | Per-rule `sudo_allowed`; generate `/etc/sudoers.d` drop-in via the dashboard |
 | Connection pool | Max connections, idle timeout, concurrency |
 | Rate limiting | Per-IP sliding window (default 60 req/min) |
 | Logging | JSONL with rotation, gzip, multiple targets |
-| SFTP | Sandbox root, path length limits |
+| SFTP | Sandbox root, upload destination prefixes, path length limits |
 
 Full reference: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
@@ -170,9 +195,10 @@ Security model: [`docs/SECURITY.md`](docs/SECURITY.md)
   and upload only (no directory listing or recursive transfer)
 - **Not a firewall / network ACL** — authorization is
   command-level, not network-level
-- **Does not reduce SSH account privileges** — if a command is
-  allowed, the SSH user executes it with whatever privileges
-  that account has
+- **Does not grant privileges by itself** — a command runs as the
+  configured SSH user. Privileged execution needs `sudo_allowed`
+  on the rule *and* a matching `/etc/sudoers.d` entry on the
+  host (the dashboard generates one)
 
 ---
 
@@ -207,8 +233,16 @@ Full reference: [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md)
 
 ## Config API & Dashboard
 
-An optional web dashboard for managing configuration without
-editing JSON files. Enable with `CONFIG_API_ENABLED=true`.
+An optional web dashboard for managing configuration without editing
+JSON files. Enable with `CONFIG_API_ENABLED=true`; it then mounts at
+`/api` (dashboard at `/api/ui/`, OpenAPI docs at `/api/docs`). Auth is a
+Bearer token (`CONFIG_API_TOKEN`) or a session cookie from
+`POST /api/auth/login`. The dashboard covers SSH targets (add, edit,
+delete, connectivity test, sudoers generation), block patterns, allowed
+commands, settings, API keys, and backups. Secrets are never returned:
+targets report `has_password` / `has_private_key`, and a PUT keeps a
+missing or empty credential, deletes an explicit `null`, and replaces
+any value.
 
 Full reference: [`docs/CONFIG-API.md`](docs/CONFIG-API.md)
 
@@ -236,13 +270,16 @@ transport. Pass your API key via `X-API-Key` or
 
 ### How do I generate an API key hash?
 
+Hashing is only needed when you write the config file by hand:
+
 ```bash
 docker compose exec mcp-ssh python -c \
   "from lib.crypto import hash_api_key; print(hash_api_key('your-key'))"
 # → pbkdf2:sha256:100000$<salt>$<hash>
 ```
 
-Or use the hash utility in the Config API dashboard.
+Or create the key in the Config API dashboard (API Key Rules tab): the server
+generates it, shows the secret once, and stores only the hash.
 
 ### How does hot reload work?
 
@@ -260,7 +297,7 @@ See [Security Model](docs/SECURITY.md) for the full chain.
 ### How does rate limiting work?
 
 Per-IP sliding window, default 60 requests per 60 seconds.
-Exceeding the limit returns HTTP 503. Configure via
+Exceeding the limit returns HTTP 429 with a `Retry-After` header. Configure via
 `settings.rate_limit` in the config file.
 
 ### Where do logs go?
@@ -275,8 +312,8 @@ optional gzip rotation.
 # Check server health
 curl http://localhost:9080/health
 
-# Validate config
-make config-test
+# Validate config (config-api suite; CI does not run it)
+cd config-api && ../.venv/bin/python -m pytest tests/
 
 # Check logs
 docker compose logs mcp-ssh

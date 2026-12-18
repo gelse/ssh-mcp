@@ -79,7 +79,11 @@
     },
     "sftp": {
       "sandbox_root": "/",
-      "max_path_length": 4096
+      "max_path_length": 4096,
+      "upload_allowed_prefixes": [
+        "/tmp",
+        "/home"
+      ]
     }
   }
 }

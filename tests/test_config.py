@@ -350,7 +350,7 @@ class TestValidationFailures:
         cfg["allowed_commands"]["api_keys"] = [
             {
                 "name": "testkey",
-                "key_hash": "sha256:" + "a" * 64,
+                "key_hash": "pbkdf2:sha256:100000$" + "a" * 32 + "$" + "a" * 64,
                 "rules": [],
             }
         ]
@@ -1559,7 +1559,7 @@ class TestDuplicateAndOverlapValidation:
         """Return a valid api_keys entry with the given *name* and hash seed."""
         return {
             "name": name,
-            "key_hash": "sha256:" + seed * 64,
+            "key_hash": f"pbkdf2:sha256:100000${seed * 32}${seed * 64}",
             "rules": [{"targets": ["*"], "commands": ["hostname"]}],
         }
 
@@ -2408,7 +2408,7 @@ class TestSudoAllowedRuleValidation:
         cfg["allowed_commands"]["api_keys"] = [
             {
                 "name": "svc",
-                "key_hash": "sha256:" + "a" * 64,
+                "key_hash": "pbkdf2:sha256:100000$" + "a" * 32 + "$" + "a" * 64,
                 "rules": [
                     {
                         "targets": ["*"],
@@ -2476,3 +2476,105 @@ class TestEnsureDefaultConfigAtomicity:
         config_file = tmp_path / "ssh-mcp-config.json"
         assert config_file.exists()
         assert stat.S_IMODE(config_file.stat().st_mode) == RESTRICTED_FILE_MODE
+
+
+class TestSftpUploadPrefixValidation:
+    """Validation of settings.sftp.upload_allowed_prefixes (SEC-004)."""
+
+    def test_default_injected_when_missing(self) -> None:
+        """A config without the key gets the documented default list."""
+        cfg = _minimal_valid_config()
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            mgr = ConfigManager(td)
+            assert mgr.data["settings"]["sftp"]["upload_allowed_prefixes"] == [
+                "/tmp",
+                "/home",
+            ]
+
+    def test_valid_custom_prefixes(self) -> None:
+        """A custom list of absolute prefixes is accepted verbatim."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": ["/data", "/srv"]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            mgr = ConfigManager(td)
+            assert mgr.data["settings"]["sftp"]["upload_allowed_prefixes"] == [
+                "/data",
+                "/srv",
+            ]
+
+    def test_prefixes_normalized(self) -> None:
+        """Trailing slashes are normalized away at validation time."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": ["/data/", "/srv//x"]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            mgr = ConfigManager(td)
+            assert mgr.data["settings"]["sftp"]["upload_allowed_prefixes"] == [
+                "/data",
+                "/srv/x",
+            ]
+
+    def test_empty_list_disables_policy(self) -> None:
+        """An empty list is valid and means 'policy disabled'."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": []}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            mgr = ConfigManager(td)
+            assert mgr.data["settings"]["sftp"]["upload_allowed_prefixes"] == []
+
+    def test_root_prefix_allowed(self) -> None:
+        """/ is a legal prefix and allows every absolute path."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": ["/"]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            mgr = ConfigManager(td)
+            assert mgr.data["settings"]["sftp"]["upload_allowed_prefixes"] == ["/"]
+
+    def test_rejects_non_list(self) -> None:
+        """A bare string is rejected, not iterated character by character."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": "/tmp"}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            with pytest.raises(ConfigValidationError, match="upload_allowed_prefixes"):
+                ConfigManager(td)
+
+    def test_rejects_relative_entry(self) -> None:
+        """Relative prefix entries are rejected."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": ["tmp/foo"]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            with pytest.raises(ConfigValidationError, match="upload_allowed_prefixes"):
+                ConfigManager(td)
+
+    def test_rejects_empty_string_entry(self) -> None:
+        """Empty-string entries are rejected."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": [""]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            with pytest.raises(ConfigValidationError, match="upload_allowed_prefixes"):
+                ConfigManager(td)
+
+    def test_rejects_non_string_entry(self) -> None:
+        """Non-string entries are rejected."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": [123]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            with pytest.raises(ConfigValidationError, match="upload_allowed_prefixes"):
+                ConfigManager(td)
+
+    def test_null_byte_entry_rejected(self) -> None:
+        """A null byte in a prefix entry is rejected."""
+        cfg = _minimal_valid_config()
+        cfg["settings"]["sftp"] = {"upload_allowed_prefixes": ["/tmp\x00"]}
+        with tempfile.TemporaryDirectory() as td:
+            _write_config(td, cfg)
+            with pytest.raises(ConfigValidationError, match="upload_allowed_prefixes"):
+                ConfigManager(td)

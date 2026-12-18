@@ -21,9 +21,13 @@ from lib.auth import (
     RulesSnapshot,
     _extract_base_command,
     _split_command_segments,
+    match_rule_tokens,
+    normalize_rules,
 )
+from lib.command_security import tokenize_command
 from lib.config import ConfigManager
 from lib.crypto import hash_api_key, verify_api_key
+from lib.exceptions import RegexTimeoutError
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +40,17 @@ def _write_config(tmpdir: str, config_dict: dict) -> str:
     conf_path = Path(tmpdir) / "ssh-mcp-config.json"
     conf_path.write_text(json.dumps(config_dict), encoding="utf-8")
     return str(conf_path)
+
+
+def _pbkdf2_hash(key: str) -> str:
+    """Deterministic PBKDF2 hash of *key* for config fixtures (fixed salt).
+
+    Mirrors the production format produced by ``hash_api_key()`` so the
+    fixtures pass config validation while staying stable across runs.
+    """
+    salt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    digest = hashlib.pbkdf2_hmac("sha256", key.encode("utf-8"), salt, 100_000)
+    return f"pbkdf2:sha256:100000${salt.hex()}${digest.hex()}"
 
 
 def _minimal_auth_config(**overrides) -> dict:
@@ -63,10 +78,7 @@ def _minimal_auth_config(**overrides) -> dict:
             "api_keys": [
                 {
                     "name": "monitoring-service",
-                    "key_hash": (
-                        "sha256:9f86d081884c7d659a2feaa0c55ad015"
-                        "a3bf4f1b2b0b822cd15d6c15b0f00a08"
-                    ),
+                    "key_hash": _pbkdf2_hash("test"),
                     "rules": [
                         {
                             "targets": ["knubbel", "home"],
@@ -80,10 +92,7 @@ def _minimal_auth_config(**overrides) -> dict:
                 },
                 {
                     "name": "full-admin",
-                    "key_hash": (
-                        "sha256:2c26b46b68ffc68ff99b453c1d304134"
-                        "13422d706483bfa0f98a5e886266e7ae"
-                    ),
+                    "key_hash": _pbkdf2_hash("foo"),
                     "rules": [
                         {"targets": ["*"], "commands": ["*"]}
                     ],
@@ -186,6 +195,23 @@ class TestCommandParsingHelpers:
     def test_split_only_delimiters(self):
         assert _split_command_segments(";;&|") == []
 
+    # -- tokenize_command (fail-closed shared tokenizer) --
+
+    def test_tokenize_command_splits_on_whitespace(self):
+        assert tokenize_command("docker ps -a") == ["docker", "ps", "-a"]
+
+    def test_tokenize_command_respects_quotes(self):
+        """Quoted spans stay one token, matching shlex on both match sides."""
+        assert tokenize_command('echo "a b"') == ["echo", "a b"]
+
+    def test_tokenize_command_empty_input_yields_no_tokens(self):
+        assert tokenize_command("") == []
+        assert tokenize_command("   ") == []
+
+    def test_tokenize_command_unbalanced_quotes_yields_no_tokens(self):
+        """A lexer error yields no tokens instead of a whitespace fallback."""
+        assert tokenize_command('docker "ps') == []
+
 
 # ---------------------------------------------------------------------------
 # TestAuthResult
@@ -240,6 +266,54 @@ class TestCheckCommandBlockPatterns:
 
 
 # ---------------------------------------------------------------------------
+# TestCheckCommandProcessSubstitution
+# ---------------------------------------------------------------------------
+
+
+class TestCheckCommandProcessSubstitution:
+    """SEC-001: ``<(...)`` / ``>(...)`` process substitution is unconditionally
+    dangerous, even when every part of it is allow-listed."""
+
+    @pytest.fixture
+    def am_allow_cat(self, tmp_path):
+        """Auth manager whose allow-list contains cat/ls/hostname — so a deny
+        can only come from the dangerous-pattern layer, never the rules."""
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["default"] = [
+            {"targets": ["*"], "commands": ["cat", "ls", "hostname"]}
+        ]
+        return _make_auth_manager(tmp_path, cfg)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat <(whoami)",
+            "cat <(id -u)",
+            "ls >(cat)",
+            "hostname <(whoami)",
+        ],
+    )
+    def test_process_substitution_denied_as_dangerous(self, am_allow_cat, command):
+        result = am_allow_cat.check_command(command, "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "blocked:dangerous-patterns"
+        assert "blocked: dangerous shell pattern(s)" in result.reason
+        assert "process substitution" in result.reason
+
+    def test_allow_listed_plain_cat_still_allowed(self, am_allow_cat):
+        """The same allow-listed commands stay usable without <(/>(."""
+        result = am_allow_cat.check_command("cat /etc/hostname", "knubbel")
+        assert result.allowed is True
+        assert result.matched_via == "default"
+
+    def test_plain_redirect_still_allowed(self, am_allow_cat):
+        """A normal output redirect must not be mistaken for >(."""
+        result = am_allow_cat.check_command("ls -la > /tmp/out", "knubbel")
+        assert result.allowed is True
+        assert result.matched_via == "default"
+
+
+# ---------------------------------------------------------------------------
 # TestBlockPatternReDoSProtection
 # ---------------------------------------------------------------------------
 
@@ -248,27 +322,40 @@ class TestBlockPatternReDoSProtection:
     """Verify the ReDoS protection layers applied to block patterns."""
 
     def test_block_patterns_compiled_with_safety_flag(self, tmp_path):
-        """Block patterns are compiled with ``re.LIMITED_TIME`` when available."""
+        """Block patterns carry ``re.LIMITED_TIME`` when a runtime exposes it.
+
+        CPython exposes no such flag (checked on 3.13/3.14), so this is a
+        compatibility guard that only asserts when a runtime provides it.
+        """
         am = _make_auth_manager(tmp_path)
         _raw, compiled = am._rules.block_patterns[0]
         limited_time = getattr(re, "LIMITED_TIME", None)
         if limited_time is not None:
             assert compiled.flags & int(limited_time)
 
-    def test_block_pattern_timeout_returns_no_match(self, tmp_path, monkeypatch):
-        """A timeout during matching yields no block -- the safe default."""
+    def test_block_pattern_timeout_denies(self, tmp_path, monkeypatch):
+        """An indeterminate block-pattern check fails closed (denies)."""
         import lib.auth as auth_mod
 
         cfg = _minimal_auth_config(block_patterns=[r"\bblockme\b"])
         cfg["allowed_commands"]["default"] = [
             {"targets": ["*"], "commands": ["blockme", "hostname"]}
         ]
-        monkeypatch.setattr(auth_mod, "safe_regex_search", lambda *a, **k: None)
+
+        def _raise(*args, **kwargs):
+            raise RegexTimeoutError("pattern match timed out")
+
+        monkeypatch.setattr(auth_mod, "safe_regex_search", _raise)
         am = _make_auth_manager(tmp_path, cfg)
         result = am.check_command("blockme", "knubbel")
-        # Pattern match timed out (returned None) so block_patterns did not
-        # block; the command passes through to the default allow rule.
-        assert result.allowed is True
+        # The default allow rule would permit this command, but the timed
+        # out block-pattern check is indeterminate and denies it instead
+        # of being skipped (fail-closed).
+        assert result.allowed is False
+        assert "timed out" in result.reason
+        assert "fail-closed" in result.reason
+        assert result.matched_via.startswith("blocked:")
+        assert "(timeout)" in result.matched_via
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +410,248 @@ class TestCheckCommandDefaultRules:
         am = _make_auth_manager(tmp_path, cfg)
         result = am.check_command("anything", "knubbel")
         assert result.allowed is True
+
+
+# ---------------------------------------------------------------------------
+# Multi-token rule matching (token-prefix semantics)
+# ---------------------------------------------------------------------------
+
+
+class TestMultiTokenRuleMatching:
+    """Multi-part allow entries match as a token prefix of the command.
+
+    Pins the semantics of multi-token command matching: the full shlex
+    token sequence of the entry must appear at the start of the command's
+    tokens, sudo is gated on that same sequence, and entries or commands
+    that cannot be tokenized never match (fail closed).
+    """
+
+    @staticmethod
+    def _config_with_commands(commands, sudo_allowed=None):
+        """A minimal config whose single default rule carries *commands*."""
+        cfg = _minimal_auth_config()
+        rule = {"targets": ["*"], "commands": commands}
+        if sudo_allowed is not None:
+            rule["sudo_allowed"] = sudo_allowed
+        cfg["allowed_commands"]["default"] = [rule]
+        return cfg
+
+    # -- token-prefix matching --
+
+    def test_full_entry_prefix_allowed(self, tmp_path):
+        """An entry matches itself and any command continuing with args."""
+        cfg = self._config_with_commands(["btrfs filesystem show"])
+        am = _make_auth_manager(tmp_path, cfg)
+        for cmd in (
+            "btrfs filesystem show",
+            "btrfs filesystem show /mnt/sdc1",
+            "btrfs   filesystem   show   --raw",
+        ):
+            result = am.check_command(cmd, "knubbel")
+            assert result.allowed is True, cmd
+            assert result.matched_via == "default"
+
+    def test_longer_entry_denies_other_subcommands(self, tmp_path):
+        """A longer entry does not widen to sibling subcommands or prefixes."""
+        cfg = self._config_with_commands(["btrfs filesystem show"])
+        am = _make_auth_manager(tmp_path, cfg)
+        for cmd in (
+            "btrfs filesystem usage",
+            "btrfs filesystem",
+            "btrfs device show",
+        ):
+            result = am.check_command(cmd, "knubbel")
+            assert result.allowed is False, cmd
+            assert result.matched_via == "denied"
+
+    def test_partial_entry_never_matches(self, tmp_path):
+        """The entry must match as a whole — and from the first token on."""
+        cfg = self._config_with_commands(["docker ps"])
+        am = _make_auth_manager(tmp_path, cfg)
+        # Too few tokens / diverging second token.
+        assert am.check_command("docker", "knubbel").allowed is False
+        assert am.check_command("docker -H tcp://x ps", "knubbel").allowed is False
+        # The entry itself and its continuations match.
+        for cmd in ("docker ps", "docker ps -a"):
+            assert am.check_command(cmd, "knubbel").allowed is True, cmd
+
+    def test_single_token_entry_matches_whole_tokens_only(self, tmp_path):
+        """Entry "ls" allows "ls -la" but never the substring "lsfoo"."""
+        cfg = self._config_with_commands(["ls"])
+        am = _make_auth_manager(tmp_path, cfg)
+        # Single-token regression: arguments continue the prefix.
+        assert am.check_command("ls -la", "knubbel").allowed is True
+        # No substring widening: the command must share whole tokens.
+        result = am.check_command("lsfoo", "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "denied"
+
+    def test_shell_wrapped_inner_command_is_denied(self, tmp_path):
+        """sh -c '<allowed>' is denied — the wrapped text is not the segment.
+
+        Only the segment's own token sequence is compared, and it starts
+        with ``sh``, which no rule lists; the quoted body stays a single
+        token behind ``-c`` and never forms the allowed prefix.
+        """
+        cfg = self._config_with_commands(["btrfs filesystem show"])
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command("sh -c 'btrfs filesystem show'", "knubbel")
+        assert result.allowed is False
+        assert result.matched_via == "denied"
+
+    def test_quoted_arguments_are_tokenized(self, tmp_path):
+        """Quoting in the command does not break prefix matching."""
+        cfg = self._config_with_commands(["docker ps"])
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command('docker ps "my container"', "knubbel")
+        assert result.allowed is True
+
+    def test_first_token_reduced_to_basename(self, tmp_path):
+        """A path-qualified binary still matches its bare allowed name."""
+        cfg = self._config_with_commands(["btrfs filesystem show"])
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command(
+            "/usr/local/sbin/btrfs filesystem show /mnt/sdc1", "knubbel"
+        )
+        assert result.allowed is True
+
+    def test_wildcard_entry_unchanged(self, tmp_path):
+        """commands: [\"*\"] keeps its allow-everything semantics."""
+        cfg = self._config_with_commands(["*"])
+        am = _make_auth_manager(tmp_path, cfg)
+        assert am.check_command("anything at all", "knubbel").allowed is True
+
+    # -- sudo gating on the token sequence --
+
+    def test_sudo_requires_the_matched_token_sequence(self, tmp_path):
+        """sudo_allowed must contain the full matched entry, not its base."""
+        cfg = self._config_with_commands(
+            ["btrfs filesystem show", "docker ps"],
+            sudo_allowed=["btrfs filesystem show"],
+        )
+        am = _make_auth_manager(tmp_path, cfg)
+
+        allowed = am.check_command(
+            "btrfs filesystem show /mnt/sdc1", "knubbel", sudo=True
+        )
+        assert allowed.allowed is True
+        assert allowed.sudo_allowed is True
+        assert allowed.sudo_denied is False
+
+        denied = am.check_command("docker ps -a", "knubbel", sudo=True)
+        assert denied.allowed is False
+        assert denied.sudo_denied is True
+        assert denied.matched_via == "default (sudo)"
+
+        # Control: the same command runs without sudo.
+        assert am.check_command("docker ps -a", "knubbel").allowed is True
+
+    def test_sudo_wildcard_allows_multi_token_entry(self, tmp_path):
+        """sudo_allowed: [\"*\"] grants sudo for a multi-token entry too."""
+        cfg = self._config_with_commands(
+            ["btrfs filesystem show"], sudo_allowed=["*"]
+        )
+        am = _make_auth_manager(tmp_path, cfg)
+        result = am.check_command(
+            "btrfs filesystem show /mnt/x", "knubbel", sudo=True
+        )
+        assert result.allowed is True
+        assert result.sudo_allowed is True
+        assert result.sudo_denied is False
+        assert result.matched_via == "default"
+
+    # -- layers other than default --
+
+    def test_api_key_layer_token_prefix(self, tmp_path):
+        """API-key rules pre-tokenized at snapshot build match as prefixes."""
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["api_keys"][0]["rules"] = [
+            {"targets": ["knubbel"], "commands": ["btrfs filesystem show"]}
+        ]
+        am = _make_auth_manager(tmp_path, cfg)
+
+        assert (
+            am.check_command(
+                "btrfs filesystem show /mnt/sdc1", "knubbel", api_key="test"
+            ).allowed
+            is True
+        )
+        assert (
+            am.check_command(
+                "btrfs filesystem usage", "knubbel", api_key="test"
+            ).allowed
+            is False
+        )
+
+    def test_network_layer_token_prefix(self, tmp_path):
+        """Network rules pre-tokenized at snapshot build match as prefixes."""
+        cfg = _minimal_auth_config()
+        cfg["allowed_commands"]["networks"][0]["rules"] = [
+            {"targets": ["*"], "commands": ["btrfs filesystem show"]}
+        ]
+        am = _make_auth_manager(tmp_path, cfg)
+
+        assert (
+            am.check_command(
+                "btrfs filesystem show /mnt/sdc1",
+                "knubbel",
+                source_ip="10.42.43.100",
+            ).allowed
+            is True
+        )
+        assert (
+            am.check_command(
+                "btrfs filesystem usage", "knubbel", source_ip="10.42.43.100"
+            ).allowed
+            is False
+        )
+
+    # -- list_allowed_commands keeps entries intact --
+
+    def test_list_allowed_commands_returns_whole_entries(self, tmp_path):
+        """Multi-token entries are listed as configured, not reduced."""
+        cfg = self._config_with_commands(["btrfs filesystem show", "hostname"])
+        am = _make_auth_manager(tmp_path, cfg)
+        assert am.list_allowed_commands("knubbel") == [
+            "btrfs filesystem show",
+            "hostname",
+        ]
+
+    # -- fail-closed edge cases (module-level matcher) --
+
+    def test_non_string_command_entries_are_ignored(self):
+        """Non-string entries are dropped by normalization, never matched."""
+        rules = normalize_rules(
+            [{"targets": ["*"], "commands": [42, None, "hostname"]}]
+        )
+        assert match_rule_tokens("hostname -f", rules, "knubbel") is not None
+        assert match_rule_tokens("42", rules, "knubbel") is None
+
+    def test_malformed_rule_dicts_are_ignored(self):
+        """Non-dict rules are dropped like the sudoers collector drops them."""
+        rules = normalize_rules(
+            ["not-a-dict", {"targets": ["*"], "commands": ["hostname"]}]
+        )
+        assert len(rules) == 1
+        assert match_rule_tokens("hostname", rules, "knubbel") is not None
+
+    def test_unparseable_entry_never_matches(self):
+        """An allow entry that cannot be shlex-parsed grants nothing."""
+        rules = normalize_rules(
+            [{"targets": ["*"], "commands": ['docker "ps']}]
+        )
+        # The command side parses fine; the broken entry must not match it
+        # (and in particular must not fall back to whitespace splitting).
+        assert match_rule_tokens("docker ps", rules, "knubbel") is None
+
+    def test_unparseable_command_never_matches(self):
+        """A command that cannot be shlex-parsed is denied, not guessed."""
+        rules = normalize_rules(
+            [{"targets": ["*"], "commands": ["docker"]}]
+        )
+        # A whitespace fallback would tokenize this to [docker, "ps] and
+        # match; fail-closed tokenization yields no tokens instead.
+        assert match_rule_tokens('docker "ps', rules, "knubbel") is None
 
 
 # ---------------------------------------------------------------------------
@@ -830,19 +1159,12 @@ class TestApiKeyHashing:
         assert verify_api_key("same-key", h1) is True
         assert verify_api_key("same-key", h2) is True
 
-    def test_backward_compat_sha256_format(self):
-        """Legacy sha256: format keys must still verify."""
-        # sha256:9f86d... = SHA-256("test")  — matches the test config
+    def test_legacy_sha256_format_rejected(self):
+        """Legacy sha256: format hashes no longer verify."""
         legacy_hash = (
             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         )
-        assert verify_api_key("test", legacy_hash) is True
-
-    def test_backward_compat_sha256_wrong_key(self):
-        """Wrong key against legacy sha256: should fail."""
-        legacy_hash = (
-            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-        )
+        assert verify_api_key("test", legacy_hash) is False
         assert verify_api_key("wrong", legacy_hash) is False
 
     def test_unknown_format_returns_false(self):

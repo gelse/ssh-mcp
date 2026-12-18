@@ -49,6 +49,7 @@ from lib.constants import (
     DEFAULT_TRUSTED_PROXIES,
     DEFAULT_MAX_SFTP_PATH_LENGTH,
     DEFAULT_SFTP_SANDBOX_ROOT,
+    DEFAULT_UPLOAD_ALLOWED_PREFIXES,
     DEFAULT_WATCHER_DEBOUNCE_SECONDS,
     DEFAULT_WATCHER_INTERVAL_SECONDS,
     LATEST_CONFIG_VERSION,
@@ -1149,8 +1150,10 @@ class ConfigManager:
                     field=f"block_patterns[{idx}]",
                 )
             try:
-                # Compile with re.LIMITED_TIME (if available) so the engine
-                # itself enforces a time bound on matching.
+                # Compile via compile_safe_pattern (applies re.LIMITED_TIME
+                # where a runtime provides it -- CPython does not); the
+                # safe_regex_search wall-clock timeout is the actual time
+                # bound on matching.
                 compile_safe_pattern(pat)
             except re.error:
                 raise ConfigValidationError(
@@ -1187,10 +1190,7 @@ class ConfigManager:
                 field="allowed_commands.api_keys",
             )
         api_keys = []
-        KEY_HASH_RE = re.compile(
-            r"^(?:sha256:[a-f0-9]{64}"
-            r"|pbkdf2:sha256:\d+\$[a-f0-9]+\$[a-f0-9]{64})$"
-        )
+        KEY_HASH_RE = re.compile(r"^pbkdf2:sha256:\d+\$[a-f0-9]+\$[a-f0-9]{64}$")
         # Map API key name -> first occurrence index for duplicate detection.
         seen_api_key_names: dict[str, int] = {}
         for idx, entry in enumerate(api_keys_raw):
@@ -1215,7 +1215,7 @@ class ConfigManager:
             if not isinstance(key_hash, str) or not KEY_HASH_RE.match(key_hash):
                 raise ConfigValidationError(
                     "api_keys entry 'key_hash' must match pattern "
-                    "'sha256:<64 hex chars>' or 'pbkdf2:sha256:<iter>$<salt>$<64 hex chars>'",
+                    "'pbkdf2:sha256:<iter>$<salt>$<64 hex chars>'",
                     field=f"api_keys[{idx}].key_hash",
                 )
             rules_raw = entry.get("rules")
@@ -1602,6 +1602,29 @@ class ConfigManager:
                 "'settings.sftp.max_path_length' must be a non-negative integer",
                 field="settings.sftp.max_path_length",
             )
+        upload_prefixes_raw = sftp_raw.get(
+            "upload_allowed_prefixes", list(DEFAULT_UPLOAD_ALLOWED_PREFIXES)
+        )
+        if not isinstance(upload_prefixes_raw, list):
+            raise ConfigValidationError(
+                "'settings.sftp.upload_allowed_prefixes' must be a list of "
+                "absolute paths",
+                field="settings.sftp.upload_allowed_prefixes",
+            )
+        upload_allowed_prefixes: list[str] = []
+        for entry in upload_prefixes_raw:
+            if (
+                not isinstance(entry, str)
+                or not entry
+                or "\x00" in entry
+                or not os.path.isabs(entry)
+            ):
+                raise ConfigValidationError(
+                    "'settings.sftp.upload_allowed_prefixes' entries must be "
+                    "non-empty absolute paths",
+                    field="settings.sftp.upload_allowed_prefixes",
+                )
+            upload_allowed_prefixes.append(os.path.normpath(entry))
 
         return {
             "version": version,
@@ -1627,6 +1650,7 @@ class ConfigManager:
                 "sftp": {
                     "sandbox_root": sandbox_root,
                     "max_path_length": max_path_length,
+                    "upload_allowed_prefixes": upload_allowed_prefixes,
                 },
                 "logging": logging_validated,
                 "rate_limit": {

@@ -39,8 +39,12 @@ Client  ──[HTTPS]──►  Reverse Proxy  ──[HTTP]──►  mcp-ssh :8
 The reverse proxy should:
 
 - Terminate TLS with a valid certificate.
-- Strip the `X-Forwarded-For` header from untrusted sources and set it to the
-  real client IP.
+- Forward `X-Forwarded-For` so that it **ends with the real client IP** and
+  list the proxy itself in `settings.trusted_proxies`. Both styles are
+  handled: *overwrite* (`proxy_set_header X-Forwarded-For $remote_addr;`)
+  and *append* (`$proxy_add_x_forwarded_for`, Traefik's default). Never
+  pass a client-supplied header through unmodified — the server selects
+  the rightmost untrusted hop, which must be the real client.
 - (Optional) Enforce IP allowlisting for the `/mcp` path at the proxy level.
 
 ### Client IP Extraction
@@ -56,6 +60,28 @@ sources, in order:
 2. **Direct peer IP** (`request.client.host`) — used whenever the header is
    absent, untrusted, malformed, or empty.
 
+When the header is honored, the client address is selected as the
+**rightmost untrusted hop**:
+
+- The comma-separated hops are walked from the right — the end the closest
+  proxy appended — and the first valid address that is **not** in
+  `trusted_proxies` is used. Hops that are themselves trusted proxies
+  (intermediary proxies in a chain append their own address) and malformed
+  hops are skipped.
+- This is correct for both proxy styles: *overwrite* proxies
+  (`proxy_set_header X-Forwarded-For $remote_addr;`) present a single hop,
+  and *append* proxies (Traefik's default, nginx
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) present
+  `<client-supplied…, real-client>`, where the rightmost untrusted hop is
+  the real client. A client that sends `X-Forwarded-For: 10.1.2.3` through
+  such a proxy therefore resolves to the proxy-appended real client —
+  spoofed values cannot choose the IP used for network authorization,
+  rate-limit keying, or audit logging.
+- If every hop is a trusted proxy, the leftmost hop is used. If the header
+  carries no usable entry at all, `FALLBACK_CLIENT_IP` is used — the direct
+  peer is deliberately *not* used as a fallback in that case, because it
+  would be the proxy itself.
+
 The extracted value is always normalized and validated using the standard
 library `ipaddress` module:
 
@@ -65,8 +91,9 @@ library `ipaddress` module:
 - **IPv4-mapped IPv6 is collapsed.** `::ffff:192.168.1.1` is normalized to
   `192.168.1.1` so that IPv4 addresses carried over IPv6 do not bypass
   IPv4-based allowlists or rate-limit keys.
-- **Whitespace is trimmed.** Leading/trailing whitespace around the first
-  `X-Forwarded-For` entry is removed before validation.
+- **Whitespace is trimmed.** Leading/trailing whitespace around each
+  `X-Forwarded-For` entry is removed before validation; empty entries are
+  dropped.
 - **Untrusted headers are ignored.** If the direct peer is not in
   `trusted_proxies`, the `X-Forwarded-For` header is never honored, defeating
   spoofed-header attacks against the rate limiter and network authorization.
@@ -88,9 +115,11 @@ with 100,000 iterations and a 16-byte random per-key salt. The stored format is:
 pbkdf2:sha256:100000$<salt_hex>$<hash_hex>
 ```
 
-Legacy SHA-256 hashes (prefixed `sha256:`) are still accepted during
-verification for backward compatibility, but **new keys are always stored in
-the PBKDF2 format**.
+Legacy SHA-256 hashes (prefixed `sha256:`) are **no longer accepted**:
+`verify_api_key()` recognizes only the PBKDF2 format, and the config
+validator rejects a `sha256:` `key_hash` at load time. A stored hash
+cannot be upgraded without the plaintext key, so a config that still
+contains one must re-issue those API keys with `hash_api_key()`.
 
 ### Timing Safety
 
@@ -103,7 +132,9 @@ response time.
 - Generate API keys with at least 128 bits of entropy (e.g. `openssl rand -hex 32`).
 - Store only hashes in `config.json` — never plaintext keys.
 - Rotate keys regularly, especially if a key may have been exposed.
-- Remove legacy `sha256:` hashes and re-hash them with PBKDF2.
+- Re-issue any API key whose config still holds a `sha256:` hash — such
+  configs no longer load, and the hash cannot be upgraded without the
+  plaintext key.
 
 ### Format Validation
 
@@ -148,6 +179,12 @@ All rules are compiled once into an immutable, frozen `RulesSnapshot`
 (`block_patterns`, `default` rules, API-key rules, and network rules) and swapped
 atomically as a single reference assignment on reload. A reader therefore never
 observes a partially-updated rule set, even while the config is being hot-reloaded.
+Rule commands are pre-tokenized into per-rule token sequences at the same build
+point, so the hot path only tokenizes the incoming command once per segment.
+
+The whole chain evaluates one **target** — the tool call's `server_name`
+argument, which must be a key in `ssh_targets`. Rules match it under `targets`,
+and `AuthResult.target` reports it.
 
 ### 1. Block Patterns (`block_patterns`)
 
@@ -172,14 +209,25 @@ backtracking). Three defense layers mitigate this:
    `check_redos_risk()` for known ReDoS-prone constructs (nested quantifiers like
    `(a+)+`, overlapping alternation like `(a|a)+`, and quantified dot-star groups
    like `(.*a){n}`). A risky pattern invalidates the whole config and is rejected.
-2. **`re.LIMITED_TIME`** — where the host Python provides it, block patterns are
-   compiled with the engine's time-limited matching flag so the regex engine
-   itself bounds matching time.
-3. **Hard timeout on match** — every block-pattern match runs through
-   `safe_regex_search()`, which executes the search on a single-worker thread and
-   aborts past a wall-clock timeout. On timeout the match is treated as **no
-   match** (i.e. the command is NOT blocked) so an attacker cannot force a block
-   or starve the executor.
+2. **Engine time limit — compatibility only** — `re.LIMITED_TIME` is applied
+   only where a runtime exposes it. No CPython release does (checked on 3.13
+   and 3.14), so this compile-time flag is **not relied on**; the timeout
+   wrapper in layer 3 is the actual time bound.
+3. **Hard timeout on match — fail closed** — every block-pattern match runs
+   through `safe_regex_search()`, which executes the search on a shared
+   bounded worker pool (`REDOGS_MATCH_EXECUTOR_MAX_WORKERS` threads) and
+   gives up past a wall-clock timeout. A timeout — including time spent
+   queued behind workers still running earlier timed-out searches — raises
+   `RegexTimeoutError`, and the authorization layer **denies the command**:
+   an indeterminate check fails closed rather than being recorded as "no
+   match", so an attacker cannot saturate the shared pool to disable the deny
+   layer for every client. Each timeout is logged at **WARNING** with the
+   offending pattern, so a pattern that stops working is visible to the
+   operator. The trade-off is explicit: a pattern that slips past the layer-1
+   screen yet backtracks pathologically can be used to cause command
+   **denials** (an availability cost), never bypasses. Keep `block_patterns`
+   free of backtracking-prone constructs — the load-time screen rejects the
+   known shapes.
 
 ### 2. Dangerous Shell Patterns
 
@@ -188,9 +236,17 @@ that enable injection:
 
 - `$()` — command substitution
 - Backticks — deprecated command substitution
+- `<(...)` / `>(...)` — bash/zsh process substitution, which runs the command
+  inside the parentheses as a hidden subprocess and passes its output (or
+  input) as a file path (`cat <(whoami)`, `ls >(tee /tmp/out)`) — the
+  executed command never appears as a command segment, so it would bypass
+  the allow-list entirely
 - `\n` / `\r` — newline injection
 
 These patterns are **always denied**, regardless of quoting or context.
+Process substitution is matched as the literal substrings `<(` and `>(`,
+which also catches fd-prefixed forms such as `2>(f)`; a plain redirect to a
+path (`ls > /tmp/x`) contains no `>(` and stays unaffected.
 
 ### 3. Command Segmentation
 
@@ -230,6 +286,14 @@ redirector that escapes stripping cannot write to protected paths.
 Command parsing uses [`shlex.split()`] for POSIX-compliant tokenization,
 preventing whitespace normalization attacks. The extracted command basename
 is validated against a character whitelist (`[a-zA-Z0-9][a-zA-Z0-9_-]*`).
+
+Allow-list entries and `sudo_allowed` names are parsed with the same
+tokenizer — the shared `tokenize_command()` helper in
+[`lib/command_security.py`](../lib/command_security.py) — so quoting is
+interpreted identically on both sides of a match, and a command or an entry
+that cannot be parsed yields no tokens at all and therefore never matches
+(fail closed: there is no whitespace-splitting fallback). Rule entries are
+tokenized once when the snapshot is built, not once per call.
 
 [`shlex.split()`]: https://docs.python.org/3/library/shlex.html#shlex.split
 
@@ -278,10 +342,12 @@ Beyond the target-wide `commands` allow-list, each rule may carry an
 optional `sudo_allowed` list that controls which of the rule's commands may
 be executed with `sudo=True`:
 
-- **Semantics** — `sudo_allowed` is a list of command names, each of which
-  must also appear in the same rule's `commands` list.  When a call sets
-  `sudo=True`, the matched rule's `sudo_allowed` list must contain the
-  command's base name for the command to be permitted.
+- **Semantics** — `sudo_allowed` is a list of command entries, each of
+  which must also appear in the same rule's `commands` list.  When a call
+  sets `sudo=True`, the matched rule's `sudo_allowed` list must contain the
+  *matched entry* — the configured token sequence that allowed the command
+  (e.g. `btrfs filesystem show`, not merely `btrfs`) — for the command to
+  be permitted.
 - **Wildcard** — the special entry `"*"` (see
   [`SUDO_ALLOWED_WILDCARD`](../lib/constants.py)) permits every command in
   the rule to run with sudo.
@@ -301,6 +367,44 @@ be executed with `sudo=True`:
   `sudo_allowed` continue to work unchanged for non-sudo calls; their sudo
   attempts are denied, matching the previous behaviour where no rule-level
   sudo control existed.
+
+### Generated Sudoers Files
+
+The dashboard can turn those grants into a `/etc/sudoers.d` drop-in
+(`GET /api/config/ssh_targets/{name}/sudoers`, see
+[`lib/sudoers.py`](../lib/sudoers.py)).  This is an operator action behind
+the Config API's authentication — it never runs during a tool call.
+
+- **Root-equivalent grants** — every entry names a bare absolute path with
+  no argument pattern (`/usr/bin/docker`), which permits any arguments.
+  sudoers matches the whole command line while the runtime rule matches
+  only the configured token prefix, so a grant for `docker`, `systemctl`
+  or `ha` is root-equivalent for that binary; the dialog says so.
+- **Multi-token grants are reduced — and reported** — sudoers cannot
+  express "only this argument prefix": a trailing `*` is not implemented
+  by sudo-rs before 0.2.9, and sudoers has no line-continuation for a
+  narrower form. An entry such as `btrfs filesystem show` is therefore
+  reduced to its base binary (`/usr/bin/btrfs`), which is *broader* than
+  the runtime check. Every such reduction is reported: the response
+  `notes` carry one line per entry, and the generated file carries a
+  matching `# note:` comment (`collect_sudo_grants()` tracks them in its
+  `broadened` list). This breadth is a known limitation for operators to
+  weigh, not a silent widening.
+- **No unrestricted rules** — a rule with `commands: ["*"]` and
+  `sudo_allowed: ["*"]` is skipped and reported, so the generated file never
+  contains `ALL`.
+- **Validated interpolation** — command names and resolved paths must match
+  [`SUDOERS_COMMAND_NAME_PATTERN`](../lib/constants.py) and
+  [`SUDOERS_PATH_PATTERN`](../lib/constants.py) before they reach a
+  sudoers line; anything else is reported as unresolved instead of being
+  written out.
+- **Fixed lookup command** — path resolution ([`resolve_command_paths`](../lib/ssh_operations.py))
+  runs one constant, read-only `command -v`/`PATH`-scan script with
+  shell-quoted names.  It bypasses the command authorization chain on
+  purpose: no caller-supplied text is executed, and the call is made by the
+  config service, not in response to a tool request.
+- **Failure surface** — an unreachable target returns 502 and no file;
+  error messages carry the SSH error type, never credentials or paths.
 
 ---
 
@@ -332,7 +436,8 @@ authorization decision correct, not just after the fact.
 
 ### Target-name sanitization (`sanitize_target_name`)
 
-`server_name` must match `[a-zA-Z0-9._-]{1,128}`. Leading/trailing whitespace
+This is the tool-level `server_name` argument, which names the target: it must
+match `[a-zA-Z0-9._-]{1,128}`. Leading/trailing whitespace
 is trimmed, then the value is validated against the regex and the
 `MAX_TARGET_NAME_LENGTH` upper bound; invalid values raise `AuthorizationError`
 and are denied at the handler boundary.
@@ -359,12 +464,76 @@ SFTP file transfer paths are validated through **eight layers of defense**:
 | 4 | URL-decoded form has no `..` | Double-encoding (`%2e%2e%2f`) |
 | 5 | Path components not `.`, `..`, or `~` | Direct traversal |
 | 6 | `normpath` result is absolute | Relative-path escape |
-| 7 | `realpath` result starts with sandbox root | Symlink escape |
+| 7 | SFTP `realpath` **on the SSH target** starts with the sandbox root (plus a local textual first pass) | Symlink escape on the target |
 | 8 | Path length within configured limit | Protocol-level buffer overflows |
 
+Layers 1–6 and 8 are pure string checks and run before any connection is
+opened.  Layer 7 runs twice: as a cheap local first pass inside
+`_validate_path()` (symlinks resolved in the mcp-ssh process, which shares
+no filesystem with the target) and, authoritatively, in
+`_validate_remote_path()` once the SFTP session is open.  There, both the
+path **and** the sandbox root are resolved with the SFTP `realpath`
+extension (paramiko's `SFTPClient.normalize()`) so symlinks are evaluated
+on the SSH target, where the transfer actually happens; the transfer then
+operates on the resolved path, never re-walking the original symlink.  A
+destination that does not exist yet makes resolution fall back to the
+nearest existing ancestor, and the unresolved suffix is re-appended
+verbatim — it can contain no `..`, `.` or `~` (layer 5 already rejected
+those).  A target whose SFTP server does not implement `realpath` fails
+closed: no transfer is performed.
+
 The sandbox root is configured via `settings.sftp.sandbox_root` and defaults
-to `"/"` (full access). To restrict file transfers, set it to a subdirectory
-such as `"/home/app/sftp"`.
+to `"/"`.  **The default grants access to the entire target filesystem and
+provides no containment** — layer 7 is skipped entirely in that case.  To
+restrict file transfers, set it to a subdirectory such as
+`"/home/app/sftp"`.
+
+`sandbox_root` is a *policy* control: it stops accidental or misdirected
+paths and symlinks from reaching outside the configured area.  It is **not**
+a defense against a hostile target root or login user — they control the
+filesystem the check runs against — and it cannot close the
+check-to-transfer window: a symlink or directory swapped *after*
+validation (TOCTOU) can still redirect the transfer, because validation,
+the transfer itself, and the upload handler's follow-up `chmod` are
+separate operations on the target.  This residual TOCTOU exists no matter
+where the check runs.
+
+### Upload destination prefixes
+
+Uploads carry a second, independent policy control:
+`settings.sftp.upload_allowed_prefixes`, defaulting to
+`["/tmp", "/home"]`.  Every prefix must be an absolute path; matching
+is component-boundary aware (`/tmpfoo` is **not** under `/tmp`) and the
+policy applies **to uploads only** — downloads are governed by
+`sandbox_root` alone.
+
+The check runs twice, mirroring how the sandbox is enforced:
+
+1. A cheap raw-path pass inside `_validate_path()` — alongside the pure
+   string layers, before any connection is opened — rejects a
+   destination outside every prefix with the distinct error type
+   `UploadPrefixError` ("Upload destination not allowed").
+2. After the SFTP session is open and `_validate_remote_path()` has
+   passed, the destination **and every prefix** are resolved on the
+   target with the same `realpath` semantics as layer 7, and the
+   resolved destination must fall under a resolved prefix.  The
+   transfer then writes to the resolved path, so a symlink on the
+   target leading from an allowed prefix to somewhere else is rejected
+   even when the raw path passed the first pass — and a link swapped in
+   after validation cannot redirect the write.
+
+Resolution fails closed: a non-absolute resolution result rejects the
+upload.  `[]` disables the policy entirely and `["/"]` allows every
+absolute destination.  Like `sandbox_root`, the setting is read once at
+startup — restart mcp-ssh after changing it; a config hot-reload alone
+does not apply it.
+
+Unlike `sandbox_root`'s default (no containment), the prefix default
+*does* restrict uploads: a destination such as `/opt/drop.bin` is
+rejected even where the default sandbox would pass.  The earlier check
+was a raw `startswith("/tmp/")` string test that had been removed as
+weak; this two-layer, component-boundary, target-resolved version
+restores the control (SEC-004).
 
 The maximum path length is configured via `settings.sftp.max_path_length` and
 defaults to `4096` bytes. Set to `0` to disable the length check.
@@ -559,10 +728,10 @@ security-relevant limits:
 
 | Setting | Default | Config Key | Behaviour |
 |---------|---------|------------|-----------|
-| Global concurrency cap | 20 | `settings.pool.max_concurrent_ssh_connections` | Enforced via `threading.Semaphore`; excess checkouts receive **HTTP 503** |
-| Per-target idle cap | 5 | `settings.pool.max_connections_per_target` | Returned connections beyond this limit are closed immediately |
-| Idle timeout | 300 seconds | `settings.pool.idle_timeout_seconds` | Stale connections are evicted by a background cleanup thread |
-| Cleanup interval | 60 seconds | `settings.pool.cleanup_interval_seconds` | Frequency of the idle-eviction sweep |
+| Global concurrency cap | 20 | `settings.max_concurrent_ssh_connections` | Enforced via `threading.Semaphore`; excess checkouts receive **HTTP 503** |
+| Per-target idle cap | 5 | `settings.pool_max_connections_per_target` | Returned connections beyond this limit are closed immediately |
+| Idle timeout | 300 seconds | `settings.pool_idle_timeout_seconds` | Stale connections are evicted by a background cleanup thread |
+| Cleanup interval | 60 seconds | `settings.pool_cleanup_interval_seconds` | Frequency of the idle-eviction sweep |
 
 **Config-change invalidation:** When the config is hot-reloaded, the pool
 receives a change notification and invalidates idle connections for any
@@ -836,7 +1005,8 @@ open a public issue. Instead, report it privately:
 - [Circuit Breaker](../lib/circuit_breaker.py) — Per-target failure tracking and fail-fast recovery
 - [Command Security](../lib/command_security.py) — Dangerous-pattern and segmentation checks
 - [Connection Pool](../lib/connection_pool.py) — Per-target SSH connection pooling
-- [File Transfer Security](../lib/file_transfer.py) — `_validate_path()` with 8-layer checks
+- [File Transfer Security](../lib/file_transfer.py) — `_validate_path()` (local
+  layers 1–8) plus `_validate_remote_path()` (target-side sandbox resolution)
 - [Input Sanitization](../lib/sanitize.py) — Command, target-name, and log-string sanitization
 - [Rate Limiter](../lib/rate_limiter.py) — Sliding-window implementation
 - [Request Context](../lib/request_context.py) — Client IP extraction and API key format validation
