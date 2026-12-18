@@ -277,12 +277,26 @@ class TestGetConfigSection:
     def test_rejects_invalid_section(
         self, client: TestClient, auth_headers: dict[str, str],
     ) -> None:
-        """GET with unknown section name returns 404."""
-        response = client.get("/config/invalid", headers=auth_headers)
+        """GET with unknown section name returns 404 without reflecting input."""
+        marker = "no_such_section_marker"
+        response = client.get(f"/config/{marker}", headers=auth_headers)
         assert response.status_code == 404
         data = response.json()
         assert data["error"] is True
         assert data["error_type"] == "ValueError"
+        assert marker not in data["message"]
+
+    def test_does_not_reflect_url_encoded_section_input(
+        self, client: TestClient, auth_headers: dict[str, str],
+    ) -> None:
+        """GET with control characters in section name does not reflect them."""
+        payload = "bad%0Asection%0AFAKE_LOG_LINE"
+        response = client.get(f"/config/{payload}", headers=auth_headers)
+        assert response.status_code == 404
+        data = response.json()
+        assert data["error"] is True
+        assert "FAKE_LOG_LINE" not in data["message"]
+        assert "\n" not in data["message"]
 
     def test_rejects_missing_token(self, client: TestClient) -> None:
         """GET section without auth returns 401."""
@@ -349,9 +363,10 @@ class TestPutConfigSection:
     def test_rejects_invalid_section(
         self, client: TestClient, auth_headers: dict[str, str],
     ) -> None:
-        """PUT with unknown section name returns 404."""
+        """PUT with unknown section name returns 404 without reflecting input."""
+        marker = "bad_section_marker"
         response = client.put(
-            "/config/bad_section",
+            f"/config/{marker}",
             json={},
             headers=auth_headers,
         )
@@ -359,6 +374,23 @@ class TestPutConfigSection:
         data = response.json()
         assert data["error"] is True
         assert data["error_type"] == "ValueError"
+        assert marker not in data["message"]
+
+    def test_does_not_reflect_url_encoded_section_input(
+        self, client: TestClient, auth_headers: dict[str, str],
+    ) -> None:
+        """PUT with control characters in section name does not reflect them."""
+        payload = "bad%0Asection%0AFAKE_LOG_LINE"
+        response = client.put(
+            f"/config/{payload}",
+            json={},
+            headers=auth_headers,
+        )
+        assert response.status_code == 404
+        data = response.json()
+        assert data["error"] is True
+        assert "FAKE_LOG_LINE" not in data["message"]
+        assert "\n" not in data["message"]
 
     def test_validates_merged_config(
         self, client: TestClient, auth_headers: dict[str, str],
