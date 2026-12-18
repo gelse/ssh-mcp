@@ -248,6 +248,15 @@ Process substitution is matched as the literal substrings `<(` and `>(`,
 which also catches fd-prefixed forms such as `2>(f)`; a plain redirect to a
 path (`ls > /tmp/x`) contains no `>(` and stays unaffected.
 
+Flat-deny was evaluated against a resolve-and-filter model (extract inner
+commands and run them through the authorization chain). The investigation
+and effort estimate are in
+[Command Substitution Analysis](COMMAND-SUBSTITUTION.md); the decision is to
+**keep flat-deny** because resolution would turn this layer into a custom
+shell parser whose dialect must match the target's login shell, while
+providing no new security capability. Newline/CR injection stays flat-denied
+regardless of any future setting.
+
 ### 3. Command Segmentation
 
 Multi-segment commands joined by pipes (`|`), semicolons (`;`), or `&&`/`||`
@@ -1079,6 +1088,7 @@ open a public issue. Instead, report it privately:
 - [API Key Hashing](../lib/crypto.py) — `hash_api_key()` and `verify_api_key()`
 - [Circuit Breaker](../lib/circuit_breaker.py) — Per-target failure tracking and fail-fast recovery
 - [Command Security](../lib/command_security.py) — Dangerous-pattern and segmentation checks
+- [Command Substitution Analysis](COMMAND-SUBSTITUTION.md) — Why substitution stays flat-denied
 - [Connection Pool](../lib/connection_pool.py) — Per-target SSH connection pooling
 - [File Transfer Security](../lib/file_transfer.py) — `_validate_path()` (local
   layers 1–8) plus `_validate_remote_path()` (target-side sandbox resolution)
